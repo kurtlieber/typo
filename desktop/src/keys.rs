@@ -65,6 +65,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ('k', false) => s.format(crate::format::Fmt::Link, tx),
         ('i', true) => s.pick_image(tx),
         ('o', false) => s.open_palette(crate::app::PalMode::Files, tx),
+        ('o', true) => s.open_local_file_dialog(tx),
         ('p', false) => s.open_palette(crate::app::PalMode::Commands, tx),
         ('e', false) => s.toggle_mode(tx),
         (',', false) => s.toggle_settings(tx),

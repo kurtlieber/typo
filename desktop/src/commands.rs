@@ -20,13 +20,16 @@ fn cmd(label: impl Into<String>, keys: &'static [&'static str], run: Run) -> Cmd
 
 pub fn commands(s: &App, dark: bool) -> Vec<Cmd> {
     let has = s.active.is_some();
+    let active_local = s.active.as_deref().is_some_and(crate::local::is_local);
+    let active_md = s.active.as_deref().is_some_and(crate::local::is_markdown);
     let mut v = vec![
         cmd("New note", &["Mod", "N"], |s, tx| s.new_note(None, tx)),
         cmd("New folder", &[], |s, tx| s.start_new_folder("", tx)),
         cmd("Open today's journal entry", &[], |s, tx| s.open_today(tx)),
         cmd("Open quick switcher", &["Mod", "O"], |s, tx| s.open_palette(PalMode::Files, tx)),
+        cmd("Open local file…", &["Mod", "Shift", "O"], |s, tx| s.open_local_file_dialog(tx)),
     ];
-    if has {
+    if has && active_md {
         let label = if s.mode == Mode::Source { "Show preview" } else { "Show source" };
         v.push(cmd(label, &["Mod", "E"], |s, tx| s.toggle_mode(tx)));
     }
@@ -45,14 +48,16 @@ pub fn commands(s: &App, dark: bool) -> Vec<Cmd> {
         v.push(cmd("Use dark theme", &[], |s, _| s.set_theme("dark")));
     }
     if has {
-        v.push(cmd("Rename note", &[], |s, tx| s.start_rename(tx)));
-        let label = if s.active.as_deref().is_some_and(|a| s.is_pinned(a)) { "Unpin note" } else { "Pin note" };
-        v.push(cmd(label, &[], |s, _| {
-            if let Some(a) = s.active.clone() {
-                s.toggle_pin(&a);
-            }
-        }));
-        v.push(cmd("Delete note", &[], |s, _| s.delete_note()));
+        if !active_local {
+            v.push(cmd("Rename note", &[], |s, tx| s.start_rename(tx)));
+            let label = if s.active.as_deref().is_some_and(|a| s.is_pinned(a)) { "Unpin note" } else { "Pin note" };
+            v.push(cmd(label, &[], |s, _| {
+                if let Some(a) = s.active.clone() {
+                    s.toggle_pin(&a);
+                }
+            }));
+            v.push(cmd("Delete note", &[], |s, _| s.delete_note()));
+        }
         v.push(cmd("Close tab", &[], |s, _| {
             if let Some(a) = s.active.clone() {
                 s.close_tab(&a);
@@ -62,10 +67,12 @@ pub fn commands(s: &App, dark: bool) -> Vec<Cmd> {
     if s.sync_ready() {
         v.push(cmd("Sync now", &[], |s, _| s.sync_now()));
     }
-    if s.active.is_some() {
+    if has && !active_local {
         v.push(cmd("Insert image…", &["Mod", "Shift", "I"], |s, tx| s.pick_image(tx)));
     }
-    if let Some(a) = s.active.as_deref() {
+    if let Some(a) = s.active.as_deref()
+        && !active_local
+    {
         if s.note_unlocked(a) {
             v.push(cmd("Lock note now", &[], |s, _| s.relock()));
             v.push(cmd("Remove password", &[], |s, tx| s.remove_password(tx)));

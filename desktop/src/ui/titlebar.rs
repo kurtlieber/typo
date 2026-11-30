@@ -3,9 +3,8 @@
 use rune::{Color, El, PointerButton, el, icon, row, text};
 
 use super::V;
-use super::widgets::{CLOSE, CODE, EYE, FOCUS, PLUS, SIDEBAR_LEFT, SIDEBAR_RIGHT, dots, icon_button, label};
+use super::widgets::{CLOSE, CODE, EYE, FILE, FOCUS, PLUS, SIDEBAR_LEFT, SIDEBAR_RIGHT, dots, icon_button, label};
 use crate::app::{App, Mode};
-use crate::md;
 use crate::theme::{mono, sans};
 
 pub fn titlebar(v: V) -> El {
@@ -36,7 +35,7 @@ fn bar(v: V) -> El {
 
     // With the sidebar open, the first tab's left border sits on the line where the content starts.
     let mut tabs = row().key("tabs").grow(1.0).min_w(0.0).h(42.0).items_end().gap(2.0).pl(if left_visible { 0.0 } else { 6.0 }).pr(4.0).clip_rounded(0.0).offset(0.0, 1.0);
-    for p_ in s.tabs.iter().filter(|t| s.files().contains_key(*t)) {
+    for p_ in s.tabs.iter().filter(|t| s.has_doc_key(t)) {
         tabs = tabs.child(tab(v, p_));
     }
     tabs = tabs.child(icon_button(p, "new-tab", &PLUS, 12.0, "New note").mb(4.75).ml(2.0).on_press_tx(|s: &mut App, tx| s.new_note(None, tx)));
@@ -46,13 +45,15 @@ fn bar(v: V) -> El {
         right = right.child(update_button(v, &rel.version));
     }
     if v.has_doc() {
-        // One button flips between source and preview. Its icon shows where it goes.
-        let (glyph, help) = if s.mode == Mode::Source {
-            (&EYE, format!("Show preview ({})", crate::keys::k(&["Mod", "E"])))
-        } else {
-            (&CODE, format!("Show source ({})", crate::keys::k(&["Mod", "E"])))
-        };
-        right = right.child(icon_button(p, "mode", glyph, 16.0, &help).role("switch").checked(s.mode == Mode::Preview).on_press_tx(|s: &mut App, tx| s.toggle_mode(tx)));
+        if v.active_is_markdown() {
+            // One button flips between source and preview. Its icon shows where it goes.
+            let (glyph, help) = if s.mode == Mode::Source {
+                (&EYE, format!("Show preview ({})", crate::keys::k(&["Mod", "E"])))
+            } else {
+                (&CODE, format!("Show source ({})", crate::keys::k(&["Mod", "E"])))
+            };
+            right = right.child(icon_button(p, "mode", glyph, 16.0, &help).role("switch").checked(s.mode == Mode::Preview).on_press_tx(|s: &mut App, tx| s.toggle_mode(tx)));
+        }
         let help = format!("Focus mode ({})", crate::keys::k(&["Mod", "."]));
         right = right.child(icon_button(p, "focus", &FOCUS, 16.0, &help).on_press_tx(|s: &mut App, tx| s.toggle_focus(tx)));
     }
@@ -96,6 +97,9 @@ fn update_button(v: V, version: &str) -> El {
 fn tab(v: V, path: &str) -> El {
     let p = v.p;
     let on = v.s.active.as_deref() == Some(path);
+    let local = crate::local::is_local(path);
+    let title = v.s.doc_label(path);
+    let tip = v.s.doc_tooltip(path);
     let open_path = path.to_string();
     let close_path = path.to_string();
     // A `/` in a key reads as a path, so the folder separator becomes `|`, as in the tree.
@@ -106,7 +110,7 @@ fn tab(v: V, path: &str) -> El {
         .w(190.0)
         .shrink()
         .min_w(72.0)
-        .pl(14.0)
+        .pl(if local { 10.0 } else { 14.0 })
         .pr(6.0)
         .gap(6.0)
         .center_y()
@@ -114,8 +118,8 @@ fn tab(v: V, path: &str) -> El {
         .fill(if on { p.bg } else { Color::TRANSPARENT })
         .hover_group()
         .role("tab")
-        .label(md::base(path).to_string())
-        .help(path.to_string())
+        .label(title.clone())
+        .help(tip)
         .pointer_buttons([PointerButton::Primary, PointerButton::Middle])
         .no_window_drag()
         .on_secondary_press({
@@ -131,7 +135,10 @@ fn tab(v: V, path: &str) -> El {
         });
     // Every tab has a 1 px border that takes room, transparent unless active, as in CSS.
     t = t.border_sides([1.0, 1.0, 0.0, 1.0], if on { p.line } else { Color::TRANSPARENT }).border_layout();
-    let name = text(md::base(path)).font(sans(13.0, 400.0)).color(if on { p.ink } else { p.mute }).group_color(p.ink).truncate().grow(1.0).shrink().min_w(0.0);
+    if local {
+        t = t.child(icon(&FILE, 12.0).color(p.mute));
+    }
+    let name = text(title).font(sans(13.0, 400.0)).color(if on { p.ink } else { p.mute }).group_color(p.ink).truncate().grow(1.0).shrink().min_w(0.0);
     let close = row()
         .key("x")
         .size(20.0, 20.0)
@@ -181,13 +188,8 @@ fn focus_bar(v: V) -> El {
 fn lean_bar(v: V) -> El {
     let p = v.p;
     let s = v.s;
-    let name = s.active.as_deref().map(md::base).unwrap_or_default().to_string();
-    let (glyph, help) = if s.mode == Mode::Source {
-        (&EYE, format!("Show preview ({})", crate::keys::k(&["Mod", "E"])))
-    } else {
-        (&CODE, format!("Show source ({})", crate::keys::k(&["Mod", "E"])))
-    };
-    row()
+    let name = s.active.as_deref().map(|a| s.doc_label(a)).unwrap_or_default();
+    let mut bar = row()
         .key("titlebar")
         .h(42.0)
         .w_full()
@@ -198,7 +200,14 @@ fn lean_bar(v: V) -> El {
         .window_drag()
         .paint_order(3)
         .child(dots(p))
-        .child(label(name, sans(13.0, 500.0), p.ink).key("lean-title").truncate().grow(1.0).shrink().min_w(0.0))
-        .child(icon_button(p, "mode", glyph, 16.0, &help).role("switch").checked(s.mode == Mode::Preview).on_press_tx(|s: &mut App, tx| s.toggle_mode(tx)))
-        .child(el().w(v.trailing))
+        .child(label(name, sans(13.0, 500.0), p.ink).key("lean-title").truncate().grow(1.0).shrink().min_w(0.0));
+    if v.active_is_markdown() {
+        let (glyph, help) = if s.mode == Mode::Source {
+            (&EYE, format!("Show preview ({})", crate::keys::k(&["Mod", "E"])))
+        } else {
+            (&CODE, format!("Show source ({})", crate::keys::k(&["Mod", "E"])))
+        };
+        bar = bar.child(icon_button(p, "mode", glyph, 16.0, &help).role("switch").checked(s.mode == Mode::Preview).on_press_tx(|s: &mut App, tx| s.toggle_mode(tx)));
+    }
+    bar.child(el().w(v.trailing))
 }

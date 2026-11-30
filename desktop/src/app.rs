@@ -164,6 +164,8 @@ pub struct App {
     pub note_windows: Vec<crate::notewin::NoteWindow>,
     /// Set in a note window: this state draws one note and saves through the main window.
     pub lean: Option<crate::notewin::Lean>,
+    /// Local filesystem browser and standalone local files (`local.rs`).
+    pub local: crate::local::LocalState,
 }
 
 /// A locked note while it is open.
@@ -190,18 +192,33 @@ pub fn init() -> App {
         c.remove("prefix");
     }
     app.mode = if app.persist.mode == "preview" { Mode::Preview } else { Mode::Source };
-    let target = crate::cli::start_target();
-    let note = target.as_ref().and_then(|t| t.1.clone());
-    let start = target.map(|t| t.0).or_else(|| app.persist.last.clone());
-    if let Some(p) = start {
-        if app.load_vault(&p).is_err() {
-            app.screen = Screen::Welcome;
-        } else if let Some(n) = note.filter(|n| app.files().contains_key(n)) {
-            if !app.tabs.contains(&n) {
-                app.tabs.push(n.clone());
+    match crate::cli::start_target() {
+        Some(crate::cli::StartTarget::Vault(dir)) => {
+            if app.load_vault(&dir).is_err() {
+                app.screen = Screen::Welcome;
             }
-            app.active = Some(n);
-            app.ensure_edit();
+        }
+        Some(crate::cli::StartTarget::File(file)) => {
+            let loaded = app.persist.last.clone().is_some_and(|p| app.load_vault(&p).is_ok());
+            if !loaded {
+                let fallback = file.parent().map(Path::to_path_buf);
+                if let Some(dir) = fallback
+                    && app.load_vault(&dir).is_ok()
+                {
+                    app.load_local_startup(file);
+                } else {
+                    app.screen = Screen::Welcome;
+                }
+            } else {
+                app.load_local_startup(file);
+            }
+        }
+        None => {
+            if let Some(p) = app.persist.last.clone()
+                && app.load_vault(&p).is_err()
+            {
+                app.screen = Screen::Welcome;
+            }
         }
     }
     if app.screen == Screen::Welcome {
@@ -275,6 +292,7 @@ impl App {
             find: None,
             note_windows: Vec::new(),
             lean: None,
+            local: crate::local::LocalState::new(),
         }
     }
 }
@@ -325,6 +343,30 @@ impl App {
         self.vault.as_ref().map_or(&EMPTY, |v| &v.files)
     }
 
+    /// Whether `p` names an openable document, either in the vault or in open local files.
+    pub fn has_doc_key(&self, p: &str) -> bool {
+        if crate::local::is_local(p) { self.local.files.contains_key(p) } else { self.files().contains_key(p) }
+    }
+
+    /// The raw stored text of `p` (vault or open local file), without unlocking.
+    pub fn raw_doc_text(&self, p: &str) -> Option<&str> {
+        if crate::local::is_local(p) {
+            self.local.files.get(p).map(|d| d.text.as_str())
+        } else {
+            self.files().get(p).map(String::as_str)
+        }
+    }
+
+    /// Short title for tabs and window titles: vault notes drop `.md`; local files keep their full name.
+    pub fn doc_label(&self, p: &str) -> String {
+        if crate::local::is_local(p) { crate::local::file_name(p) } else { md::base(p).to_string() }
+    }
+
+    /// Tooltip / full display path for tabs.
+    pub fn doc_tooltip(&self, p: &str) -> String {
+        if let Some(lp) = crate::local::path(p) { store::tilde(&lp) } else { p.to_string() }
+    }
+
     /// The active note's text. An unlocked note gives its plain text, and a locked note none.
     pub fn active_text(&self) -> &str {
         let Some(a) = &self.active else { return "" };
@@ -333,6 +375,9 @@ impl App {
 
     /// A note's text, or nothing while it is locked.
     pub fn note_text(&self, p: &str) -> &str {
+        if crate::local::is_local(p) {
+            return self.local.files.get(p).map_or("", |d| d.text.as_str());
+        }
         if let Some(u) = self.unlocked.get(p) {
             return &u.text;
         }
@@ -341,7 +386,7 @@ impl App {
 
     /// The note at `p` is locked and not open: its text needs the password.
     pub fn note_locked(&self, p: &str) -> bool {
-        !self.unlocked.contains_key(p) && self.files().get(p).is_some_and(|t| crate::lock::is_locked(t))
+        !crate::local::is_local(p) && !self.unlocked.contains_key(p) && self.files().get(p).is_some_and(|t| crate::lock::is_locked(t))
     }
 
     /// The note at `p` is locked and open now.
@@ -416,12 +461,14 @@ impl App {
     }
 
     fn session(&self) -> Session {
+        let tabs: Vec<String> = self.tabs.iter().filter(|p| !crate::local::is_local(p)).cloned().collect();
+        let active = self.active.clone().filter(|a| !crate::local::is_local(a)).or_else(|| tabs.first().cloned());
         Session {
-            tabs: self.tabs.clone(),
-            active: self.active.clone(),
-            recent: self.recent.iter().take(30).cloned().collect(),
+            tabs,
+            active,
+            recent: self.recent.iter().filter(|p| !crate::local::is_local(p)).take(30).cloned().collect(),
             expanded: self.expanded.iter().cloned().collect(),
-            pinned: self.pinned.clone(),
+            pinned: self.pinned.iter().filter(|p| !crate::local::is_local(p)).cloned().collect(),
             pins_closed: !self.pins_open,
         }
     }
@@ -461,6 +508,7 @@ impl App {
         changed |= self.sync_mcp_http();
         changed |= self.check_link_click(tx);
         changed |= self.apply_outside_changes();
+        changed |= self.poll_local_files(t);
         changed |= self.poll_sync(t, tx);
         changed |= self.poll_update(t, tx);
         changed |= self.images.poll();
@@ -627,14 +675,20 @@ impl App {
         if self.lean.is_some() {
             return;
         }
-        let Some(v) = &self.vault else { return };
-        let wrote = !self.dirty.is_empty();
-        for rel in std::mem::take(&mut self.dirty) {
-            if let Some(text) = v.files.get(&rel) {
-                self.writer.send(Op::Write { root: v.path.clone(), rel, text: text.clone() });
+        let mut wrote_vault = false;
+        for key in std::mem::take(&mut self.dirty) {
+            if crate::local::is_local(&key) {
+                if let Some(doc) = self.local.files.get(&key) {
+                    self.writer.send(Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                }
+            } else if let Some(v) = &self.vault
+                && let Some(text) = v.files.get(&key)
+            {
+                self.writer.send(Op::Write { root: v.path.clone(), rel: key, text: text.clone() });
+                wrote_vault = true;
             }
         }
-        if wrote {
+        if wrote_vault {
             self.sync_after_save();
         }
     }
@@ -656,13 +710,18 @@ impl App {
             return;
         }
         self.writer.wait(Duration::from_secs(5));
-        if let Some(v) = &self.vault {
-            for rel in std::mem::take(&mut self.dirty) {
-                if let Some(text) = v.files.get(&rel) {
-                    if let Err(e) = vault::write_note(&v.path, &rel, text) {
-                        eprintln!("typo: could not save {rel}: {e}");
-                    }
+        for key in std::mem::take(&mut self.dirty) {
+            if crate::local::is_local(&key) {
+                if let Some(doc) = self.local.files.get(&key)
+                    && let Err(e) = vault::write_abs(&doc.path, &doc.disk_text())
+                {
+                    eprintln!("typo: could not save {}: {e}", doc.path.display());
                 }
+            } else if let Some(v) = &self.vault
+                && let Some(text) = v.files.get(&key)
+                && let Err(e) = vault::write_note(&v.path, &key, text)
+            {
+                eprintln!("typo: could not save {key}: {e}");
             }
         }
         self.store_session();
@@ -675,7 +734,7 @@ impl App {
     pub(crate) fn mark_dirty(&mut self, rel: &str) {
         if self.lean.is_some() {
             // A note window saves through the main window.
-            let text = self.files().get(rel).cloned().unwrap_or_default();
+            let text = self.raw_doc_text(rel).unwrap_or_default().to_string();
             self.send_to_main(rel, text);
             return;
         }
@@ -687,6 +746,20 @@ impl App {
 
     /// Changes a note's text from outside the editor (a task box, a link rewrite).
     pub fn set_text(&mut self, rel: &str, text: String) {
+        if crate::local::is_local(rel) {
+            if let Some(e) = self.edits.get_mut(rel)
+                && e.text != text
+            {
+                let (a, b) = (e.anchor.min(text.len()), e.focus.min(text.len()));
+                e.replace_text(text.clone());
+                e.set_selection(a, b);
+            }
+            if let Some(doc) = self.local.files.get_mut(rel) {
+                doc.text = text;
+            }
+            self.mark_dirty(rel);
+            return;
+        }
         if self.unlocked.contains_key(rel) {
             if let Some(e) = self.edits.get_mut(rel)
                 && e.text != text
@@ -737,6 +810,7 @@ impl App {
         }
         self.persist.last = Some(path.to_path_buf());
         self.vault = Some(v);
+        self.local.files.clear();
         self.edits.clear();
         self.rebuild_names();
         if self.waker.is_some() {
@@ -843,9 +917,13 @@ impl App {
 
     pub fn ensure_edit(&mut self) {
         if let Some(a) = self.active.clone() {
-            let text = match self.unlocked.get(&a) {
-                Some(u) => u.text.clone(),
-                None => self.files().get(&a).filter(|t| !crate::lock::is_locked(t)).cloned().unwrap_or_default(),
+            let text = if crate::local::is_local(&a) {
+                self.local.files.get(&a).map(|d| d.text.clone()).unwrap_or_default()
+            } else {
+                match self.unlocked.get(&a) {
+                    Some(u) => u.text.clone(),
+                    None => self.files().get(&a).filter(|t| !crate::lock::is_locked(t)).cloned().unwrap_or_default(),
+                }
             };
             self.edits.entry(a).or_insert_with(|| {
                 let mut e = TextEdit::new(text);
@@ -871,6 +949,15 @@ impl App {
     pub fn after_edit(&mut self) {
         let Some(a) = self.active.clone() else { return };
         let Some(text) = self.edits.get(&a).map(|e| e.text.clone()) else { return };
+        if crate::local::is_local(&a) {
+            if let Some(doc) = self.local.files.get_mut(&a)
+                && doc.text != text
+            {
+                doc.text = text;
+                self.mark_dirty(&a);
+            }
+            return;
+        }
         if self.unlocked.contains_key(&a) {
             self.store_unlocked(&a, text);
             return;
@@ -894,9 +981,10 @@ impl App {
     }
 
     pub fn open_file(&mut self, path: &str, sel: Option<Sel>, tx: &mut Tx) {
-        if self.files().get(path).is_none() {
+        if !self.has_doc_key(path) {
             return;
         }
+        let local = crate::local::is_local(path);
         if !self.tabs.iter().any(|t| t == path) {
             self.tabs.push(path.to_string());
         }
@@ -911,19 +999,21 @@ impl App {
         }
         self.tab_menu = None;
         self.active = Some(path.to_string());
-        let mut d = md::dir(path).to_string();
-        while !d.is_empty() {
-            self.expanded.insert(d.clone());
-            d = md::dir(&d).to_string();
+        if !local {
+            let mut d = md::dir(path).to_string();
+            while !d.is_empty() {
+                self.expanded.insert(d.clone());
+                d = md::dir(&d).to_string();
+            }
+            self.recent.retain(|x| x != path);
+            self.recent.insert(0, path.to_string());
+            self.recent.truncate(30);
         }
-        self.recent.retain(|x| x != path);
-        self.recent.insert(0, path.to_string());
-        self.recent.truncate(30);
         self.palette = None;
         self.renaming = None;
         self.vault_menu = false;
         self.prev_head = 0;
-        if sel.is_some_and(|s| s.force_source) {
+        if sel.is_some_and(|s| s.force_source) || !crate::local::is_markdown(path) {
             self.mode = Mode::Source;
         }
         self.ensure_edit();
@@ -960,10 +1050,23 @@ impl App {
         };
         self.tabs.remove(i);
         self.edits.remove(p);
-        // A closed note locks again.
+        // A closed note locks again. A closed local file flushes pending edits and drops from memory.
         self.unlocked.remove(p);
+        if crate::local::is_local(p) {
+            if self.dirty.remove(p)
+                && let Some(doc) = self.local.files.get(p)
+            {
+                self.writer.send(Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+            }
+            if !self.note_windows.iter().any(|w| w.path == p) {
+                self.local.files.remove(p);
+            }
+        }
         if self.active.as_deref() == Some(p) {
             self.active = to_other.or_else(|| self.tabs.get(i.min(self.tabs.len().saturating_sub(1))).cloned());
+            if self.active.as_deref().is_some_and(|a| !crate::local::is_markdown(a)) {
+                self.mode = Mode::Source;
+            }
             if self.find.is_some() && self.active.is_none() {
                 self.find = None;
             }
@@ -999,6 +1102,9 @@ impl App {
 
     pub fn delete_note(&mut self) {
         let Some(p) = self.active.clone() else { return };
+        if crate::local::is_local(&p) {
+            return;
+        }
         self.unlocked.remove(&p);
         let Some(v) = &mut self.vault else { return };
         v.files.remove(&p);
@@ -1063,6 +1169,9 @@ impl App {
 
     pub fn start_rename(&mut self, tx: &mut Tx) {
         let Some(a) = &self.active else { return };
+        if crate::local::is_local(a) {
+            return;
+        }
         let mut e = TextEdit::new(md::base(a));
         let n = e.text.len();
         e.set_selection(0, n);
@@ -1135,7 +1244,9 @@ impl App {
     // ---------- Modes and panels ----------
 
     pub fn toggle_mode(&mut self, tx: &mut Tx) {
-        if self.active.is_none() {
+        let Some(a) = self.active.as_deref() else { return };
+        if !crate::local::is_markdown(a) {
+            self.mode = Mode::Source;
             return;
         }
         self.mode = if self.mode == Mode::Source { Mode::Preview } else { Mode::Source };

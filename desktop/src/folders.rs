@@ -442,11 +442,14 @@ impl App {
 
     /// Moves a note to `.trash` in the folder, open or not.
     pub fn delete_path(&mut self, p: &str) {
+        if crate::local::is_local(p) {
+            return;
+        }
         let was = self.active.clone();
         self.active = Some(p.to_string());
         self.delete_note();
         if was.as_deref() != Some(p) {
-            self.active = was.filter(|a| self.files().contains_key(a));
+            self.active = was.filter(|a| self.has_doc_key(a));
         }
     }
 }

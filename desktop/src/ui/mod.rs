@@ -41,7 +41,10 @@ impl V<'_> {
         self.s.screen == Screen::Vault
     }
     pub fn has_doc(&self) -> bool {
-        self.is_vault() && self.s.active.as_ref().is_some_and(|a| self.s.files().contains_key(a))
+        self.is_vault() && self.s.active.as_ref().is_some_and(|a| self.s.has_doc_key(a))
+    }
+    pub fn active_is_markdown(&self) -> bool {
+        self.s.active.as_deref().is_some_and(crate::local::is_markdown)
     }
     pub fn focus(&self) -> bool {
         self.is_vault() && self.s.focus && self.has_doc()
@@ -50,7 +53,7 @@ impl V<'_> {
         self.is_vault() && self.s.lean.is_none() && self.s.persist.left_open && !self.focus() && self.vw >= 680.0
     }
     pub fn right_visible(&self) -> bool {
-        self.is_vault() && self.s.lean.is_none() && self.s.persist.right_open && !self.focus() && self.has_doc() && self.vw >= 1100.0
+        self.is_vault() && self.s.lean.is_none() && self.s.persist.right_open && !self.focus() && self.has_doc() && self.active_is_markdown() && self.vw >= 1100.0
     }
 }
 

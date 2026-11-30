@@ -60,6 +60,9 @@ impl App {
     /// Opens the dialog that asks for a new password, for the active note.
     pub fn ask_lock(&mut self, tx: &mut Tx) {
         let Some(a) = self.active.clone() else { return };
+        if crate::local::is_local(&a) {
+            return;
+        }
         if self.note_unlocked(&a) {
             self.relock();
             return;
