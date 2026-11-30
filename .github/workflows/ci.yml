@@ -1,4 +1,4 @@
-# Tests Typo on every pull request and push to main that changes desktop/. Ship tags a release
+# Tests Typo on every pull request that changes desktop/. Ship tags a release
 # from main (FORK.md, "Releases"), so a failure here shows on the pull request, before the merge.
 #
 # - test: every test in desktop/ on Linux, the GFM spec test included. The tests that need a real
@@ -11,9 +11,6 @@ name: CI
 on:
   pull_request:
     paths: ["desktop/**", .github/release-notes.md, .github/workflows/ci.yml]
-  push:
-    branches: [main]
-    paths: ["desktop/**", .github/workflows/ci.yml]
 
 permissions:
   contents: read
