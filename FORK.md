@@ -57,7 +57,7 @@ The version in `desktop/Cargo.toml` is the release. A pull request that changes 
 1. Raises that version. Use three numbers, `X.Y.Z`: the updater reads no more. `cargo build` updates `desktop/Cargo.lock` to match.
 2. Rewrites `.github/release-notes.md` for the new version.
 
-CI (`.github/workflows/ci.yml`) checks every pull request that changes `desktop/`: all of `cargo test` on Linux, a compile on macOS and Windows, and the two steps above. It runs again on each push to `main`.
+CI (`.github/workflows/ci.yml`) checks every pull request that changes `desktop/`: all of `cargo test` on Linux, a compile on macOS and Windows, and the two steps above. It does not re-run on pushes to `main` (each merge comes from a pull request and `ship.yml` / `release.yml` build all three platforms on `main`).
 
 Ship runs the GFM spec test (`cargo test gfm_spec`, `desktop/README.md`, "Develop") before it tags a release, and a failure stops the release before anything is tagged. Run it yourself before a pull request that changes Markdown: a new entry in its `DEVIATIONS` list needs a reason in the pull request.
 
