@@ -63,12 +63,24 @@ impl App {
 
     /// The note's full path on disk.
     pub fn abs_path(&self, p: &str) -> Option<String> {
+        if let Some(lp) = crate::local::path(p) {
+            return Some(lp.to_string_lossy().into_owned());
+        }
         self.vault.as_ref().map(|v| v.path.join(p).to_string_lossy().into_owned())
     }
 
     /// What Copy path copies: the full path, or a Markdown link.
     pub fn path_text(&self, p: &str, markdown: bool) -> String {
-        if markdown { md_link(p) } else { self.abs_path(p).unwrap_or_default() }
+        if markdown {
+            if let Some(lp) = crate::local::path(p) {
+                let raw = lp.to_string_lossy();
+                let name = crate::local::file_name(p).replace('[', "\\[").replace(']', "\\]");
+                return format!("[{name}]({})", escape_md_url(&raw));
+            }
+            md_link(p)
+        } else {
+            self.abs_path(p).unwrap_or_default()
+        }
     }
 
     pub fn copy_path(&mut self, p: &str, markdown: bool, tx: &mut Tx) {
@@ -81,10 +93,10 @@ impl App {
     /// Opens `p` in a pane of its own, focused, beside (Right) or under (Down) the note open now,
     /// which stays in the first pane. With no other note open both panes show `p`.
     pub fn split_tab(&mut self, p: &str, dir: Dir, tx: &mut Tx) {
-        if !self.files().contains_key(p) {
+        if !self.has_doc_key(p) {
             return;
         }
-        let keep = self.active.clone().filter(|a| self.files().contains_key(a)).unwrap_or_else(|| p.to_string());
+        let keep = self.active.clone().filter(|a| self.has_doc_key(a)).unwrap_or_else(|| p.to_string());
         self.split = None;
         self.focus = false;
         self.open_file(p, None, tx);
@@ -95,7 +107,7 @@ impl App {
     pub fn split_view(&self) -> Option<&Split> {
         let sp = self.split.as_ref()?;
         let a = self.active.as_ref()?;
-        let open = |p: &String| self.tabs.contains(p) && self.files().contains_key(p);
+        let open = |p: &String| self.tabs.contains(p) && self.has_doc_key(p);
         (open(a) && open(&sp.other)).then_some(sp)
     }
 
@@ -156,8 +168,7 @@ impl App {
     }
 }
 
-/// A Markdown link to the note, relative to the folder: `[Name](Folder/Name.md)`.
-pub fn md_link(p: &str) -> String {
+fn escape_md_url(p: &str) -> String {
     let mut url = String::new();
     for c in p.chars() {
         match c {
@@ -169,6 +180,12 @@ pub fn md_link(p: &str) -> String {
             _ => url.push(c),
         }
     }
+    url
+}
+
+/// A Markdown link to the note, relative to the folder: `[Name](Folder/Name.md)`.
+pub fn md_link(p: &str) -> String {
+    let url = escape_md_url(p);
     let name = md::base(p).replace('[', "\\[").replace(']', "\\]");
     format!("[{name}]({url})")
 }

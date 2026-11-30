@@ -36,6 +36,7 @@ pub fn tab_menu(v: V) -> El {
     // A locked note stays in the main window, and find needs its text.
     let locked = s.note_locked(&path) || s.note_unlocked(&path);
     let shut = s.note_locked(&path);
+    let local = crate::local::is_local(&path);
     let on = |f: fn(&mut App, &str, &mut Tx)| -> Option<Run> {
         let p = path.clone();
         Some(Box::new(move |s: &mut App, tx: &mut Tx| f(s, &p, tx)))
@@ -55,7 +56,7 @@ pub fn tab_menu(v: V) -> El {
         Item::Row { key: "tmn-replace", label: "Replace…", hint: keys::replace_keys(), danger: false, run: if shut { None } else { on(|s, p, tx| s.find_in(p, true, tx)) } },
         Item::Copy,
         Item::Line,
-        Item::Row { key: "tmn-delete", label: "Delete file", hint: String::new(), danger: true, run: on(|s, p, _| s.delete_tab_note(p)) },
+        Item::Row { key: "tmn-delete", label: "Delete file", hint: String::new(), danger: true, run: if local { None } else { on(|s, p, _| s.delete_tab_note(p)) } },
     ];
     let h = 10.0 + items.iter().map(|it| if matches!(it, Item::Line) { LINE } else { ROW }).sum::<f32>();
     let x = m.x.min(v.vw - W - 8.0).max(8.0);

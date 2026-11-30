@@ -49,33 +49,36 @@ pub fn outline(v: V) -> El {
     if heads.is_empty() {
         c = c.child(label("No headings in this note.", sans(12.5, 400.0), p.mute).py(2.0).px(10.0));
     }
-    c = c.child(text("linked from").font(mono(11.0, 400.0)).color(p.mute).pt(26.0).px(10.0).pb(8.0));
-    let mut back = s.active.as_ref().map(|a| md::backlinks(s.files(), a)).unwrap_or_default();
-    if let Some(vault) = &s.vault {
-        back.sort_by_key(|(p, _)| (vault.born.get(p).copied().unwrap_or(u128::MAX), p.clone()));
-    }
-    let name_style = sans(13.0, 400.0);
-    let small = mono(10.5, 400.0);
-    let shift = super::baseline_shift(name_style, small);
-    for (i, (bp, _)) in back.iter().enumerate() {
-        let path = bp.clone();
-        c = c.child(
-            row()
-                .key(format!("bl-{i}"))
-                .gap(8.0)
-                .py(4.0)
-                .px(10.0)
-                .radius(6.0)
-                .hover(p.hover)
-                .hover_group()
-                .role("button")
-                .on_press_tx(move |s: &mut App, tx| s.open_file(&path, None, tx))
-                .child(text(md::base(bp)).font(name_style).color(p.ink2).group_color(p.ink).truncate().shrink().min_w(0.0))
-                .child(text(md::dir(bp)).font(small).color(p.mute).truncate().grow(1.0).shrink().min_w(0.0).mt(shift)),
-        );
-    }
-    if back.is_empty() {
-        c = c.child(text("No notes link here yet.").font(sans(12.5, 400.0).lh(12.5 * 1.45)).color(p.mute).py(2.0).px(10.0));
+    let active_local = s.active.as_deref().is_some_and(crate::local::is_local);
+    if !active_local {
+        c = c.child(text("linked from").font(mono(11.0, 400.0)).color(p.mute).pt(26.0).px(10.0).pb(8.0));
+        let mut back = s.active.as_ref().map(|a| md::backlinks(s.files(), a)).unwrap_or_default();
+        if let Some(vault) = &s.vault {
+            back.sort_by_key(|(p, _)| (vault.born.get(p).copied().unwrap_or(u128::MAX), p.clone()));
+        }
+        let name_style = sans(13.0, 400.0);
+        let small = mono(10.5, 400.0);
+        let shift = super::baseline_shift(name_style, small);
+        for (i, (bp, _)) in back.iter().enumerate() {
+            let path = bp.clone();
+            c = c.child(
+                row()
+                    .key(format!("bl-{i}"))
+                    .gap(8.0)
+                    .py(4.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .hover(p.hover)
+                    .hover_group()
+                    .role("button")
+                    .on_press_tx(move |s: &mut App, tx| s.open_file(&path, None, tx))
+                    .child(text(md::base(bp)).font(name_style).color(p.ink2).group_color(p.ink).truncate().shrink().min_w(0.0))
+                    .child(text(md::dir(bp)).font(small).color(p.mute).truncate().grow(1.0).shrink().min_w(0.0).mt(shift)),
+            );
+        }
+        if back.is_empty() {
+            c = c.child(text("No notes link here yet.").font(sans(12.5, 400.0).lh(12.5 * 1.45)).color(p.mute).py(2.0).px(10.0));
+        }
     }
     col().key("outline").w(236.0).h_full().min_h(0.0).border_sides([0.0, 0.0, 0.0, 1.0], p.line).border_layout().scroll(ScrollSpec { stick_bottom: false }).child(c)
 }
@@ -107,7 +110,7 @@ pub fn status(v: V) -> El {
     };
     let read = format!("{} min read", ((wc as f32 / 230.0).round() as usize).max(1));
     let mut r = row().key("status").h(29.0).w_full().gap(18.0).px(16.0).center_y().border_sides([1.0, 0.0, 0.0, 0.0], p.line).border_layout().clip_rounded(0.0).child(label(pos_label, style, p.mute));
-    if !preview {
+    if !preview && s.active.as_deref().is_some_and(|a| !crate::local::is_local(a)) {
         if let Some(t) = link_at_caret(doc, pos) {
             let verb = if s.names.resolve(&t).is_some() { " to open “" } else { " to create “" };
             r = r.child(text(format!("{}{verb}{t}”", mod_click())).font(style).color(p.acc).truncate().shrink().min_w(0.0));

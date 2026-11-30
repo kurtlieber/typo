@@ -160,6 +160,22 @@ impl App {
         if src.starts_with("http://") || src.starts_with("https://") {
             return Source::Url(src.to_string());
         }
+        if let Some(p) = src.strip_prefix("file://") {
+            return Source::File(PathBuf::from(p));
+        }
+        if Path::new(src).is_absolute() {
+            return Source::File(PathBuf::from(src));
+        }
+        // A standalone local Markdown file resolves relative images against its own directory.
+        if let Some(lp) = note.and_then(crate::local::path) {
+            if let Some(parent) = lp.parent() {
+                let p = parent.join(src);
+                if p.is_file() {
+                    return Source::File(p);
+                }
+            }
+            return Source::Missing(src.to_string());
+        }
         let Some(v) = &self.vault else { return Source::Missing(src.to_string()) };
         let dir = note.map_or("", md::dir);
         if img.embed {
@@ -174,12 +190,6 @@ impl App {
                 .or_else(|| all.iter().find(|p| md::dir(p) == dir && p.to_lowercase().ends_with(&name)))
                 .or_else(|| all.iter().find(|p| p.rsplit('/').next().is_some_and(|n| n.to_lowercase() == name)));
             return hit.map_or_else(|| Source::Missing(src.to_string()), |p| Source::File(v.path.join(p)));
-        }
-        if let Some(p) = src.strip_prefix("file://") {
-            return Source::File(PathBuf::from(p));
-        }
-        if Path::new(src).is_absolute() {
-            return Source::File(PathBuf::from(src));
         }
         // Relative to the note, as Markdown means it, then relative to the notes folder.
         for base in [dir, ""] {
@@ -199,6 +209,10 @@ impl App {
         let Some(root) = self.vault.as_ref().map(|v| v.path.clone()) else { return false };
         if self.active.is_none() {
             self.notice = Some("Open a note first, then add the image to it.".into());
+            return false;
+        }
+        if self.active.as_deref().is_some_and(crate::local::is_local) {
+            self.notice = Some("Images can only be inserted into vault notes.".into());
             return false;
         }
         if self.active.as_deref().is_some_and(|a| self.note_locked(a)) {
@@ -240,7 +254,7 @@ impl App {
     /// Saves pasted PNG bytes into `attachments/` and links them at the caret.
     pub fn paste_image(&mut self, png: &[u8], tx: &mut Tx) -> bool {
         let Some(root) = self.vault.as_ref().map(|v| v.path.clone()) else { return false };
-        if self.active.is_none() {
+        if self.active.is_none() || self.active.as_deref().is_some_and(crate::local::is_local) {
             return false;
         }
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);

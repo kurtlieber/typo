@@ -50,7 +50,7 @@ impl App {
     /// Opens the note in a window of its own, or brings its window to the front. With `move_tab`
     /// its tab here closes.
     pub fn open_note_window(&mut self, p: &str, move_tab: bool) {
-        if self.lean.is_some() || !self.files().contains_key(p) {
+        if self.lean.is_some() || !self.has_doc_key(p) {
             return;
         }
         if self.note_locked(p) || self.note_unlocked(p) {
@@ -72,7 +72,7 @@ impl App {
                 rune::open_window(WindowSpec::from_app(key.clone(), app));
                 Some(h)
             };
-            let sent = self.files().get(p).cloned().unwrap_or_default();
+            let sent = self.raw_doc_text(p).unwrap_or_default().to_string();
             self.note_windows.push(NoteWindow { key, path: p.to_string(), handle, sent, settings: self.persist.settings.clone() });
         }
         if move_tab {
@@ -85,10 +85,13 @@ impl App {
         let mut s = App::blank(self.persist.clone(), self.writer.clone());
         s.screen = Screen::Vault;
         s.vault = self.vault.clone();
+        if let Some(doc) = self.local.files.get(p) {
+            s.local.files.insert(p.to_string(), doc.clone());
+        }
         s.names = self.names.clone();
         s.tabs = vec![p.to_string()];
         s.active = Some(p.to_string());
-        s.mode = self.mode;
+        s.mode = if crate::local::is_markdown(p) { self.mode } else { crate::app::Mode::Source };
         s.lean = Some(Lean { key: key.to_string(), main: main_handle(), titled: false });
         s.ensure_edit();
         s
@@ -111,7 +114,7 @@ impl App {
 
     /// A note window's poll: its title, and images as they load.
     pub(crate) fn poll_lean(&mut self, tx: &mut Tx) -> bool {
-        let title = self.active.as_deref().map(md::base).unwrap_or_default().to_string();
+        let title = self.active.as_deref().map(|a| self.doc_label(a)).unwrap_or_default();
         if let Some(l) = &mut self.lean
             && !l.titled
         {
@@ -126,7 +129,22 @@ impl App {
         let Some(l) = &self.lean else { return };
         let Some(m) = &l.main else { return };
         let key = l.key.clone();
-        m.update(move |m, _| m.note_windows.retain(|w| w.key != key));
+        m.update(move |m, _| {
+            let path = m.note_windows.iter().find(|w| w.key == key).map(|w| w.path.clone());
+            m.note_windows.retain(|w| w.key != key);
+            if let Some(p) = path
+                && crate::local::is_local(&p)
+                && !m.tabs.contains(&p)
+                && !m.note_windows.iter().any(|w| w.path == p)
+            {
+                if m.dirty.remove(&p)
+                    && let Some(doc) = m.local.files.get(&p)
+                {
+                    m.writer.send(crate::vault::Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                }
+                m.local.files.remove(&p);
+            }
+        });
     }
 
     /// A note window: the main window has newer text for the note.
@@ -138,7 +156,11 @@ impl App {
             e.replace_text(text.clone());
             e.set_selection(a, b);
         }
-        if let Some(v) = &mut self.vault {
+        if crate::local::is_local(rel) {
+            if let Some(doc) = self.local.files.get_mut(rel) {
+                doc.text = text;
+            }
+        } else if let Some(v) = &mut self.vault {
             v.files.insert(rel.to_string(), text);
         }
     }
@@ -169,7 +191,7 @@ impl App {
         if let Some(w) = self.note_windows.iter_mut().find(|w| w.key == key) {
             w.sent = text.clone();
         }
-        if self.files().get(rel) != Some(&text) {
+        if self.raw_doc_text(rel) != Some(text.as_str()) {
             self.set_text(rel, text);
         }
     }
@@ -179,14 +201,19 @@ impl App {
     pub(crate) fn poll_windows(&mut self) -> bool {
         let mut gone = Vec::new();
         for w in &mut self.note_windows {
-            let Some(text) = self.vault.as_ref().and_then(|v| v.files.get(&w.path)) else {
+            let text = if crate::local::is_local(&w.path) {
+                self.local.files.get(&w.path).map(|d| d.text.as_str())
+            } else {
+                self.vault.as_ref().and_then(|v| v.files.get(&w.path).map(String::as_str))
+            };
+            let Some(text) = text else {
                 gone.push(w.key.clone());
                 continue;
             };
-            if *text != w.sent {
-                w.sent = text.clone();
+            if text != w.sent {
+                w.sent = text.to_string();
                 if let Some(h) = &w.handle {
-                    let (p, t) = (w.path.clone(), text.clone());
+                    let (p, t) = (w.path.clone(), text.to_string());
                     h.update(move |s, _| s.take_text(&p, t));
                 }
             }

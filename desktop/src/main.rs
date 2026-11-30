@@ -12,6 +12,7 @@ mod format;
 mod html2md;
 mod images;
 mod keys;
+mod local;
 mod lock;
 mod lock_app;
 mod mcp;

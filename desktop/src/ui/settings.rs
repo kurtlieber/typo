@@ -479,8 +479,9 @@ fn updates(v: V) -> El {
 
 fn keys(v: V) -> El {
     let p = v.p;
-    let rows: [(&str, &[&str]); 12] = [
+    let rows: [(&str, &[&str]); 13] = [
         ("Quick switcher", &["Mod", "O"]),
+        ("Open local file", &["Mod", "Shift", "O"]),
         ("Command palette", &["Mod", "P"]),
         ("New note", &["Mod", "N"]),
         ("Source / preview", &["Mod", "E"]),

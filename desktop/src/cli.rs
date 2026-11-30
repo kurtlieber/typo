@@ -1,21 +1,26 @@
-//! Command-line arguments: `typo [folder]`, `typo mcp --folder <path>` and `typo sync`.
+//! Command-line arguments: `typo [folder | file]`, `typo mcp --folder <path>` and `typo sync`.
 
 use std::path::PathBuf;
 
-/// A folder, or a note in a folder, named on the command line. It opens instead of the last
-/// folder. For a note, the second value is its path inside the folder.
-pub fn start_target() -> Option<(PathBuf, Option<String>)> {
+/// What was named on the command line: a folder to open as a vault, or a file to open alongside
+/// the vault (or inside it if the file belongs to it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartTarget {
+    Vault(PathBuf),
+    File(PathBuf),
+}
+
+/// A folder or file named on the command line.
+pub fn start_target() -> Option<StartTarget> {
     if rune::is_headless() {
-        return std::env::var_os("TYPO_FOLDER").map(|p| (PathBuf::from(p), None));
+        return std::env::var_os("TYPO_FOLDER").map(|p| StartTarget::Vault(PathBuf::from(p)));
     }
     let arg = rune::extra_args().iter().map(PathBuf::from).find(|p| p.exists())?.canonicalize().ok()?;
     if arg.is_dir() {
-        return Some((arg, None));
+        Some(StartTarget::Vault(arg))
+    } else {
+        Some(StartTarget::File(arg))
     }
-    let is_md = arg.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"));
-    let dir = arg.parent()?.to_path_buf();
-    let name = arg.file_name()?.to_string_lossy().into_owned();
-    Some((dir, is_md.then_some(name)))
 }
 
 /// Runs `typo mcp`, if that is what was asked. Returns false to start the app instead.
@@ -44,7 +49,7 @@ pub fn run_subcommand() -> bool {
             true
         }
         Some("--help" | "-h") => {
-            println!("Typo, a plain editor for folders of Markdown files.\n\nUsage:\n  typo [folder]               Open the app, optionally on a folder\n  typo mcp --folder <path>    Serve a folder to AI apps over MCP (stdio)\n  typo sync [--folder <path>] Sync a folder once, with no window (default: Documents)\n  typo --version              Print the version");
+            println!("Typo, a plain editor for folders of Markdown files.\n\nUsage:\n  typo [folder | file]        Open the app, optionally on a folder or local file\n  typo mcp --folder <path>    Serve a folder to AI apps over MCP (stdio)\n  typo sync [--folder <path>] Sync a folder once, with no window (default: Documents)\n  typo --version              Print the version");
             true
         }
         _ => false,

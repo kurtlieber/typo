@@ -1,11 +1,12 @@
 //! The left sidebar: the folder menu, files, search and tags.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use rune::{Color, El, ScrollSpec, Span, col, el, icon, rich, row, text, text_input};
 
 use super::V;
-use super::widgets::{CHEVRON_DOWN, CHEVRON_RIGHT, CLOSE, FOLDER, FOLDER_OPEN, FOLDER_PLUS, PIN, PLUS, SEARCH, SYNC, label};
+use super::widgets::{ARROW_UP, CHEVRON_DOWN, CHEVRON_RIGHT, CLOSE, FOLDER, FOLDER_OPEN, FOLDER_PLUS, HOME, PIN, PLUS, SEARCH, SYNC, label};
 use crate::folders::{MenuOn, row_key};
 use crate::app::{App, Panel, Sel};
 use crate::keys::k;
@@ -123,10 +124,16 @@ pub fn sidebar(v: V) -> El {
         .pt(6.0)
         .px(8.0)
         .pb(10.0)
+        .border_sides([if s.left_panel == Panel::Files && s.local.open { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], p.line)
+        .border_layout()
         .child(foot_btn("foot-new", "New note", k(&["Mod", "N"]), |s, tx| s.new_note(None, tx)))
         .child(foot_btn("foot-settings", "Settings", k(&["Mod", ","]), |s, _| s.open_settings()));
 
-    let mut side = col().key("sidebar").w(248.0).h_full().min_h(0.0).child(head).child(tabs).child(list).child(foot);
+    let mut side = col().key("sidebar").w(248.0).h_full().min_h(0.0).child(head).child(tabs).child(list);
+    if s.left_panel == Panel::Files {
+        side = side.child(local_pane(v));
+    }
+    side = side.child(foot);
     if s.vault_menu {
         side = side.child(vault_menu(v));
     }
@@ -223,6 +230,171 @@ fn files_panel(v: V) -> El {
         c = c.child(label("No notes yet.", sans(13.0, 400.0), p.mute).py(6.0).px(22.0));
     }
     c.children(rows)
+}
+
+/// The second file tree at the bottom of the sidebar: browses arbitrary local directories
+/// lazily and opens plain-text files without syncing them.
+fn local_pane(v: V) -> El {
+    let p = v.p;
+    let s = v.s;
+    let open = s.local.open;
+    let root_name = crate::local::root_label(&s.local.root);
+    let root_tip = crate::store::tilde(&s.local.root);
+    let at_home = s.local.root == crate::local::home_dir();
+
+    let chev = el()
+        .key("local-chev")
+        .w(12.0)
+        .h(12.0)
+        .center()
+        .child(icon(&CHEVRON_RIGHT, 8.0).color(p.mute).rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 }).rotate_motion(rune::Spring::new(0.12, 0.0)));
+
+    let toggle = row()
+        .key("local-toggle")
+        .h(24.0)
+        .px(4.0)
+        .gap(5.0)
+        .center_y()
+        .radius(5.0)
+        .hover(p.hover)
+        .hover_group()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .role("button")
+        .label(format!("Local files ({root_tip})"))
+        .help(root_tip)
+        .on_press(|s: &mut App| {
+            s.local.open = !s.local.open;
+            if s.local.open {
+                s.local.refresh();
+            }
+        })
+        .child(chev)
+        .child(label("local", mono(11.5, 400.0), if open { p.ink } else { p.mute }).group_color(p.ink))
+        .child(text(root_name).font(mono(11.0, 400.0)).color(p.mute).truncate().grow(1.0).shrink().min_w(0.0));
+
+    let mini_btn = |key: &str, glyph: &'static rune::Icon, tip: &str| {
+        row()
+            .key(key)
+            .size(22.0, 22.0)
+            .center()
+            .radius(5.0)
+            .hover(p.hover)
+            .hover_group()
+            .role("button")
+            .label(tip)
+            .help(tip)
+            .child(icon(glyph, 13.0).color(p.mute).group_color(p.ink))
+    };
+
+    let mut header = row()
+        .key("local-bar")
+        .h(32.0)
+        .w_full()
+        .pl(8.0)
+        .pr(10.0)
+        .gap(2.0)
+        .center_y()
+        .child(toggle);
+
+    if s.local.root.parent().is_some() {
+        header = header.child(mini_btn("local-up", &ARROW_UP, "Parent folder").on_press(|s: &mut App| s.local.go_up()));
+    }
+    if !at_home {
+        header = header.child(mini_btn("local-home", &HOME, "Home folder (~)").on_press(|s: &mut App| s.local.go_home()));
+    }
+    let hid_on = s.local.show_hidden;
+    let hid_tip = if hid_on { "Hide hidden files" } else { "Show hidden files" };
+    header = header.child(
+        row()
+            .key("local-hidden")
+            .size(22.0, 22.0)
+            .center()
+            .radius(5.0)
+            .hover(p.hover)
+            .hover_group()
+            .role("button")
+            .label(hid_tip)
+            .help(hid_tip)
+            .on_press(|s: &mut App| s.local.show_hidden = !s.local.show_hidden)
+            .child(label(".*", mono(10.5, 500.0), if hid_on { p.acc } else { p.mute }).group_color(if hid_on { p.acc } else { p.ink })),
+    );
+    header = header.child(mini_btn("local-browse", &FOLDER, "Browse another folder…").on_press_tx(|s: &mut App, tx| s.pick_local_root_dialog(tx)));
+
+    let mut pane = col()
+        .key("local-pane")
+        .w_full()
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
+        .border_layout()
+        .child(header);
+
+    if open {
+        let active_abs = s.active.as_deref().and_then(|a| {
+            crate::local::path(a).or_else(|| s.vault.as_ref().map(|v| v.path.join(a)))
+        });
+        let mut rows = Vec::new();
+        walk_local(v, &s.local.root, 0, active_abs.as_deref(), &mut rows);
+        let tree = col().key("local-tree").w_full().pb(8.0).role("tree").children(rows);
+        let scroll = col().key("local-scroll").grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec { stick_bottom: false }).child(tree);
+        pane = pane.grow(1.0).min_h(0.0).child(scroll);
+    }
+    pane
+}
+
+fn local_row_key(kind: &str, path: &Path) -> String {
+    format!("{kind}:{}", path.to_string_lossy().replace('/', "|"))
+}
+
+fn walk_local(v: V, dir: &Path, depth: usize, active_abs: Option<&Path>, rows: &mut Vec<El>) {
+    let s = v.s;
+    let p = v.p;
+    if s.local.dir_errors.contains_key(dir) {
+        rows.push(
+            label("Cannot read folder", sans(12.5, 400.0), p.mute)
+                .py(4.0)
+                .pl(28.0 + depth as f32 * 20.0)
+                .pr(12.0),
+        );
+        return;
+    }
+    let Some(entries) = s.local.entries.get(dir) else { return };
+    let mut shown = 0usize;
+    for entry in entries {
+        if entry.hidden && !s.local.show_hidden {
+            continue;
+        }
+        shown += 1;
+        let tip = crate::store::tilde(&entry.path);
+        if entry.is_dir {
+            let open = s.local.expanded.contains(&entry.path);
+            let target = entry.path.clone();
+            rows.push(
+                tree_row(v, &local_row_key("ldir", &entry.path), &entry.name, depth, true, open, false, None)
+                    .help(tip)
+                    .on_press(move |s: &mut App| s.local.toggle_dir(&target)),
+            );
+            if open {
+                walk_local(v, &entry.path, depth + 1, active_abs, rows);
+            }
+        } else {
+            let on = active_abs == Some(entry.path.as_path());
+            let target = entry.path.clone();
+            rows.push(
+                tree_row(v, &local_row_key("lfile", &entry.path), &entry.name, depth, false, false, on, None)
+                    .help(tip)
+                    .on_press_tx(move |s: &mut App, tx| s.open_local_file(target.clone(), tx)),
+            );
+        }
+    }
+    if shown == 0 {
+        rows.push(
+            label("Empty folder", sans(12.5, 400.0), p.mute)
+                .py(4.0)
+                .pl(28.0 + depth as f32 * 20.0)
+                .pr(12.0),
+        );
+    }
 }
 
 fn walk(v: V, n: &Node, depth: usize, rows: &mut Vec<El>) {

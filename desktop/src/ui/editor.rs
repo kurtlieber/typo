@@ -20,7 +20,7 @@ pub fn body(v: V) -> El {
     let left = v.left_visible();
     // Under an active first tab the corner is square, so the tab's left border runs straight
     // down into the sheet's.
-    let first = v.s.tabs.iter().find(|t| v.s.files().contains_key(*t));
+    let first = v.s.tabs.iter().find(|t| v.s.has_doc_key(t));
     let round = left && (focus || first.is_none() || first != v.s.active.as_ref());
     let corner = if round { [10.0, 0.0, 0.0, 0.0] } else { [0.0; 4] };
     let mut sheet = col().key("sheet").grow(1.0).min_w(0.0).min_h(0.0).fill(p.bg).clip_corners(corner).corners(corner);
@@ -114,10 +114,11 @@ fn other_pane(v: V, note: &str, full: bool) -> El {
         column = column.max_w(size * 0.6 * 72.0 + 2.0 * pad_x);
     }
     column = column.child(static_crumb(v, note, "o-crumb"));
+    let is_md = crate::local::is_markdown(note);
     column = column.child(if s.note_locked(note) {
         label("Locked", sans(14.0, 400.0), v.p.mute).key("o-locked")
-    } else if s.mode == Mode::Source {
-        el().key("o-source").w_full().child(mirror(v, text, "o-", None, &[], None))
+    } else if s.mode == Mode::Source || !is_md {
+        el().key("o-source").w_full().child(mirror(v, text, "o-", None, &[], None, is_md))
     } else {
         preview::preview_of(v, text, note, "o-")
     });
@@ -158,6 +159,17 @@ fn pane_close(v: V, key: &str, focused: bool) -> El {
 fn static_crumb(v: V, note: &str, key: &str) -> El {
     let p = v.p;
     let style = mono(12.0, 400.0);
+    if crate::local::is_local(note) {
+        let dir = crate::local::parent_display(note);
+        let name = crate::local::file_name(note);
+        let mut r = row().key(key).h(24.0).mb(30.0).gap(6.0).center_y();
+        if !dir.is_empty() {
+            r = r.child(text(dir).font(style).color(p.mute).truncate().shrink().min_w(0.0)).child(label("/", style, p.mark));
+        }
+        return r
+            .child(label(name, style, p.ink2))
+            .child(el().ml(4.0).px(6.0).py(1.0).radius(4.0).fill(p.soft).child(label("local", mono(10.5, 400.0), p.mute)));
+    }
     let dir = md::dir(note).to_string();
     let mut r = row().key(key).h(24.0).mb(30.0).gap(6.0).center_y();
     if !dir.is_empty() {
@@ -234,12 +246,12 @@ const TOOLBAR_BOTTOM: f32 = 16.0;
 /// The height of the floating toolbar.
 const TOOLBAR_H: f32 = 36.0;
 
-/// Whether the formatting toolbar shows: source mode, the setting on, a note open and not
-/// locked, and not in focus mode.
+/// Whether the formatting toolbar shows: source mode, the setting on, a Markdown note open and
+/// not locked, and not in focus mode.
 fn shows_toolbar(v: V) -> bool {
     let s = v.s;
     let locked = s.active.as_deref().is_some_and(|a| s.note_locked(a));
-    v.has_doc() && !v.focus() && s.mode == Mode::Source && s.settings().toolbar && !locked
+    v.has_doc() && v.active_is_markdown() && !v.focus() && s.mode == Mode::Source && s.settings().toolbar && !locked
 }
 
 /// The toolbar's lock: a plain note gets a password, and an unlocked note locks again. The
@@ -306,7 +318,8 @@ fn toolbar(v: V) -> El {
     // No border: a shadow lifts the toolbar off the page. On a dark page a shadow hardly shows,
     // so the toolbar is a little lighter than the page there.
     let (fill, near, far) = if p.dark { (p.bg.mix(p.ink, 0.05), 0.45, 0.55) } else { (p.bg, 0.08, 0.14) };
-    row()
+    let is_local = v.s.active.as_deref().is_some_and(crate::local::is_local);
+    let mut r = row()
         .key("toolbar")
         .h(TOOLBAR_H)
         .px(4.0)
@@ -327,26 +340,35 @@ fn toolbar(v: V) -> El {
         .child(btn("fmt-strike", &STRIKE, "Strikethrough".into(), Fmt::Strike))
         .child(btn("fmt-heading", &HEADING, "Heading".into(), Fmt::Heading))
         .child(sep("sep-1"))
-        .child(btn("fmt-link", &LINK, format!("Link ({})", k(&["Mod", "K"])), Fmt::Link))
-        .child(btn("fmt-wiki", &WIKI, "Note link".into(), Fmt::Wiki))
+        .child(btn("fmt-link", &LINK, format!("Link ({})", k(&["Mod", "K"])), Fmt::Link));
+    if !is_local {
+        r = r.child(btn("fmt-wiki", &WIKI, "Note link".into(), Fmt::Wiki));
+    }
+    r = r
         .child(sep("sep-2"))
         .child(btn("fmt-bullets", &BULLETS, "Bulleted list".into(), Fmt::Bullet))
         .child(btn("fmt-numbers", &NUMBERS, "Numbered list".into(), Fmt::Number))
         .child(btn("fmt-task", &TASK, "Task".into(), Fmt::Task))
         .child(btn("fmt-quote", &QUOTE, "Quote".into(), Fmt::Quote))
-        .child(btn("fmt-code", &CODE, "Code".into(), Fmt::Code))
-        .child(sep("sep-3"))
-        .child(icon_button(p, "fmt-image", &IMAGE, 16.0, &format!("Insert an image ({})", k(&["Mod", "Shift", "I"]))).on_press_tx(|s: &mut App, tx| s.pick_image(tx)))
+        .child(btn("fmt-code", &CODE, "Code".into(), Fmt::Code));
+    if !is_local {
+        r = r
+            .child(sep("sep-3"))
+            .child(icon_button(p, "fmt-image", &IMAGE, 16.0, &format!("Insert an image ({})", k(&["Mod", "Shift", "I"]))).on_press_tx(|s: &mut App, tx| s.pick_image(tx)));
         // A note window leaves pins and locks to the main window.
-        .child(if v.s.lean.is_none() { row().key("note-tools").gap(2.0).center_y().child(sep("sep-4")).child(pin_button(v)).child(lock_button(v)) } else { el() })
+        if v.s.lean.is_none() {
+            r = r.child(row().key("note-tools").gap(2.0).center_y().child(sep("sep-4")).child(pin_button(v)).child(lock_button(v)));
+        }
+    }
+    r
 }
 
 fn crumb(v: V) -> El {
     let p = v.p;
     let s = v.s;
     let active = s.active.clone().unwrap_or_default();
-    if s.lean.is_some() {
-        // A note window can't rename: the main window owns the folder.
+    if s.lean.is_some() || crate::local::is_local(&active) {
+        // A note window or standalone local file cannot rename in place.
         return static_crumb(v, &active, "crumb");
     }
     let dir = md::dir(&active).to_string();
@@ -414,7 +436,7 @@ fn source(v: V) -> El {
     let dim = if v.focus() && s.settings().dim_focus { Some(md::para_range(doc, caret)) } else { None };
     let hits = s.find_matches();
     let cur = s.find.as_ref().and_then(|f| f.cur);
-    let mirror = mirror(v, doc, "", dim, &hits, cur);
+    let mirror = mirror(v, doc, "", dim, &hits, cur, v.active_is_markdown());
 
     let empty = TextEdit::new("");
     let input = text_input(edit.unwrap_or(&empty), style)
@@ -437,20 +459,20 @@ fn source(v: V) -> El {
 
 /// The highlighted lines under the editor, or a whole note in the other pane. Keys start with
 /// `prefix`. `hits` are find's matches, `cur` the one selected.
-fn mirror(v: V, doc: &str, prefix: &str, dim: Option<(usize, usize)>, hits: &[(usize, usize)], cur: Option<usize>) -> El {
+fn mirror(v: V, doc: &str, prefix: &str, dim: Option<(usize, usize)>, hits: &[(usize, usize)], cur: Option<usize>, markdown: bool) -> El {
     let p = v.p;
     let s = v.s;
     let style = ed_style(v);
     let mut mirror = col().key(format!("{prefix}hl")).w_full().a11y_hidden();
     let mut fence = false;
     // Each line is cached: typing inside a line builds only that line again.
-    let theme_id = (v.dark, s.settings().font.clone(), s.settings().size, s.names_gen);
+    let theme_id = (v.dark, s.settings().font.clone(), s.settings().size, s.names_gen, markdown);
     let (dim_hit, cur_hit) = (p.acc.alpha(0.2), p.acc.alpha(0.45));
     let mut start = 0;
     let mut h = 0;
     for (i, ln) in doc.split('\n').enumerate() {
-        let is_f = md::is_fence(ln);
-        let in_code = is_f || fence;
+        let is_f = markdown && md::is_fence(ln);
+        let in_code = markdown && (is_f || fence);
         let opacity = dim.map(|(a, b)| if i < a || i > b { 0.28f32 } else { 1.0 });
         // Find's matches on this line, in line bytes. A match across lines marks each part.
         let end = start + ln.len();
@@ -472,7 +494,10 @@ fn mirror(v: V, doc: &str, prefix: &str, dim: Option<(usize, usize)>, hits: &[(u
         mirror = mirror.child(rune::memo(format!("{prefix}ln-{i}"), version, || {
             let mut line_el;
             let found = marks.iter().map(|&(a, b, c)| Span { bg: Some(if c { cur_hit } else { dim_hit }), ..Span::new(a, b) });
-            if in_code {
+            if !markdown {
+                let spans: Vec<Span> = found.collect();
+                line_el = rich(if ln.is_empty() { " ".to_string() } else { ln.to_string() }, spans).color(p.ink).span_radius(3.0);
+            } else if in_code {
                 let mut spans = if is_f { vec![Span { color: Some(p.mark), ..Span::new(0, ln.len()) }] } else { Vec::new() };
                 spans.extend(found);
                 line_el = rich(if ln.is_empty() { " ".to_string() } else { ln.to_string() }, spans).fill(p.code).color(p.ink2);
@@ -536,11 +561,12 @@ pub fn follow_link_at_caret(s: &mut App, tx: &mut Tx) {
 fn on_editor_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // A caret move that follows a key is not a click (see `App::check_link_click`).
     s.key_moved = true;
+    let is_md = s.active.as_deref().is_some_and(crate::local::is_markdown);
     let m = ev.mods;
     match &ev.key {
         // The field would keep Escape, so focus mode and open menus take it here.
         Key::Escape => s.escape(tx),
-        Key::Command(c) if (*c == 'b' || *c == 'i') && !m.shift && !m.alt => {
+        Key::Command(c) if is_md && (*c == 'b' || *c == 'i') && !m.shift && !m.alt => {
             let mk = if *c == 'b' { "**" } else { "*" };
             let e = s.cur_edit();
             let (a, b) = (e.anchor.min(e.focus), e.anchor.max(e.focus));
@@ -550,14 +576,14 @@ fn on_editor_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.after_edit();
             true
         }
-        Key::Enter if m.cmd => {
+        Key::Enter if is_md && m.cmd => {
             follow_link_at_caret(s, tx);
             true
         }
         // On a list item Tab nests it and Shift+Tab moves it out. Elsewhere Tab types two spaces.
         Key::Tab if !m.cmd && !m.alt => {
             let e = s.cur_edit();
-            match crate::format::indent(&e.text, e.anchor, e.focus, m.shift) {
+            match if is_md { crate::format::indent(&e.text, e.anchor, e.focus, m.shift) } else { None } {
                 Some(ed) => replace(s, ed),
                 None if !m.shift => {
                     s.cur_edit().insert("  ");
@@ -567,7 +593,7 @@ fn on_editor_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             true
         }
-        Key::Enter if !m.shift && !m.alt => {
+        Key::Enter if is_md && !m.shift && !m.alt => {
             let cont = s.settings().continue_lists;
             let e = s.cur_edit();
             if e.anchor == e.focus && cont {

@@ -91,6 +91,8 @@ pub fn count_notes(root: &Path) -> usize {
 #[derive(Debug)]
 pub enum Op {
     Write { root: PathBuf, rel: String, text: String },
+    /// Writes a standalone local file outside the vault to its exact path on disk.
+    WriteAbs { path: PathBuf, text: String },
     Rename { root: PathBuf, from: String, to: String },
     Delete { root: PathBuf, rel: String },
     /// Writes a file that is not a note, such as an image from sync.
@@ -146,6 +148,7 @@ impl Writer {
                         failed2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let what = match &op {
                             Op::Write { rel, .. } | Op::WriteBytes { rel, .. } | Op::Delete { rel, .. } | Op::DeleteFolder { rel, .. } | Op::Mkdir { rel, .. } => rel.clone(),
+                            Op::WriteAbs { path, .. } => crate::store::tilde(path),
                             Op::Rename { from, .. } => from.clone(),
                             Op::SaveState(_) => "settings".into(),
                             Op::Barrier(_) | Op::SaveSyncBase { .. } => String::new(),
@@ -183,6 +186,23 @@ pub fn write_note(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
     apply(&Op::Write { root: root.to_path_buf(), rel: rel.to_string(), text: text.to_string() })
 }
 
+/// Writes an arbitrary local file atomically when possible, preserving existing permissions.
+pub fn write_abs(path: &Path, text: &str) -> std::io::Result<()> {
+    let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let tmp = path.with_file_name(format!(".{name}.typo-tmp"));
+    if std::fs::write(&tmp, text).is_ok() {
+        if let Some(p) = perms {
+            let _ = std::fs::set_permissions(&tmp, p);
+        }
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, text)
+}
+
 impl Writer {
     /// Waits, up to `max`, until every operation sent so far is done.
     pub fn wait(&self, max: std::time::Duration) {
@@ -210,6 +230,7 @@ pub(crate) fn apply(op: &Op) -> std::io::Result<()> {
             std::fs::write(&tmp, text)?;
             std::fs::rename(&tmp, &p)
         }
+        Op::WriteAbs { path, text } => write_abs(path, text),
         Op::Rename { root, from, to } => {
             let dst = root.join(to);
             if let Some(d) = dst.parent() {
