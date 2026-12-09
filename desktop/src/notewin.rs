@@ -140,9 +140,11 @@ impl App {
                 if m.dirty.remove(&p)
                     && let Some(doc) = m.local.files.get(&p)
                 {
-                    m.writer.send(crate::vault::Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                    let seq = m.writer.send(crate::vault::Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                    m.record_write(&p, seq);
                 }
                 m.local.files.remove(&p);
+                m.write_seq.remove(&p);
             }
         });
     }

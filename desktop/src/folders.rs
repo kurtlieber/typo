@@ -225,7 +225,7 @@ impl App {
             }
         }
         v.folders.sort();
-        self.writer.send(Op::Rename { root, from: folder.to_string(), to: to.clone() });
+        let seq = self.writer.send(Op::Rename { root, from: folder.to_string(), to: to.clone() });
         // Links by note name still find their notes. Links that spell out the folder follow it.
         let mut rewritten = Vec::new();
         if update {
@@ -241,6 +241,8 @@ impl App {
             }
         }
         for (from, n) in &notes {
+            self.record_write(from, seq);
+            self.record_write(n, seq);
             if let Some(u) = self.unlocked.remove(from) {
                 self.unlocked.insert(n.clone(), u);
             }
@@ -288,7 +290,9 @@ impl App {
         if let Some(b) = v.born.remove(from) {
             v.born.insert(to.clone(), b);
         }
-        self.writer.send(Op::Rename { root, from: from.to_string(), to: to.clone() });
+        let seq = self.writer.send(Op::Rename { root, from: from.to_string(), to: to.clone() });
+        self.record_write(from, seq);
+        self.record_write(&to, seq);
         // Links by note name still find it. Links that spell out the old folder follow it.
         let mut rewritten = Vec::new();
         if update {
@@ -421,8 +425,9 @@ impl App {
             v.born.remove(p);
         }
         v.folders.retain(|f| !inside(f));
-        self.writer.send(Op::DeleteFolder { root, rel: folder.to_string() });
+        let seq = self.writer.send(Op::DeleteFolder { root, rel: folder.to_string() });
         for p in &gone {
+            self.record_write(p, seq);
             self.close_tab(p);
             self.edits.remove(p);
         }
