@@ -603,6 +603,7 @@ impl App {
         }
         if any {
             self.rebuild_names();
+            self.sync_after_save();
         }
         any
     }

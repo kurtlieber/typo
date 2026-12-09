@@ -47,9 +47,11 @@ pub struct SyncState {
     manual: bool,
     /// The last sync failed, with this message.
     pub error: Option<String>,
+    /// Consecutive sync failures, for exponential retry backoff.
+    fail_count: u32,
     /// The pins the running sync started with. The app applies only what the sync changed.
     pins_sent: Option<std::collections::BTreeSet<String>>,
-    /// When the last sync started, on the app clock. "Every 5 min" counts from it, so a sync
+    /// When the last sync started, on the app clock. Periodic syncs count from it, so a sync
     /// that fails does not start again at once.
     last_try: Option<f64>,
     last_tick: f64,
@@ -61,6 +63,10 @@ impl SyncState {
     }
     pub fn testing(&self) -> bool {
         self.test.is_some()
+    }
+    #[cfg(test)]
+    pub(crate) fn at_for_test(&self) -> Option<f64> {
+        self.at
     }
 }
 
@@ -97,6 +103,7 @@ impl App {
 
     /// The settings changed, so the connection must be tested again.
     pub fn sync_changed(&mut self) {
+        self.sync.fail_count = 0;
         if self.persist.settings.sync.connected {
             self.persist.settings.sync.connected = false;
             self.persist_later();
@@ -117,15 +124,17 @@ impl App {
         }
     }
 
-    /// Called after notes are saved: "On save" syncs a moment after typing stops.
+    /// Called after notes are saved: "On save" debounces 1.5 s after typing pauses rather than
+    /// firing repeatedly mid-sentence.
     pub fn sync_after_save(&mut self) {
-        if self.settings().sync.when == "save" {
-            self.sync_soon(1.5);
+        if self.settings().sync.when == "save" && self.sync_ready() {
+            self.sync.at = Some(self.now.get() + 1.5);
         }
     }
 
     pub fn sync_now(&mut self) {
         self.sync.manual = true;
+        self.sync.fail_count = 0;
         self.sync_status = SyncStatus::Testing { msg: "Syncing…".into() };
         self.start_sync();
     }
@@ -196,23 +205,33 @@ impl App {
         if let Some(res) = self.sync.job.as_ref().and_then(|j| j.take()) {
             self.sync.job = None;
             changed = true;
+            let mut failed = false;
             match res {
                 Ok(out) => {
-                    let n = self.files().len();
                     let place = out.place.clone();
-                    self.apply_sync(out);
+                    let applied = self.apply_sync(out);
                     self.sync.error = None;
-                    self.persist.settings.sync.last_sync = Some(super::sign::now_secs() * 1000);
-                    self.persist_later();
-                    if self.sync.manual {
-                        self.sync_status = SyncStatus::Ok { msg: format!("Synced {n} {} with {place}.", if n == 1 { "note" } else { "notes" }) };
+                    self.sync.fail_count = 0;
+                    if applied {
+                        self.persist.settings.sync.last_sync = Some(super::sign::now_secs() * 1000);
+                        self.persist_later();
+                        if self.sync.manual {
+                            let n = self.files().len();
+                            self.sync_status = SyncStatus::Ok { msg: format!("Synced {n} {} with {place}.", if n == 1 { "note" } else { "notes" }) };
+                        }
                     }
                 }
                 Err(msg) => {
+                    failed = true;
+                    self.sync.fail_count = self.sync.fail_count.saturating_add(1);
                     if self.sync.manual {
                         self.sync_status = SyncStatus::Error { msg: msg.clone(), missing: Vec::new() };
                     }
                     self.sync.error = Some(msg);
+                    if self.settings().sync.when != "manual" {
+                        let backoff = (15.0 * f64::from(1u32 << self.sync.fail_count.saturating_sub(1).min(4))).min(300.0);
+                        self.sync_soon(backoff);
+                    }
                 }
             }
             // After a sync that started by itself, the settings show the live state again.
@@ -220,12 +239,12 @@ impl App {
                 self.sync_status = SyncStatus::Idle;
             }
             self.sync.manual = false;
-            if std::mem::take(&mut self.sync.again) {
+            if std::mem::take(&mut self.sync.again) && !failed {
                 self.sync_soon(0.5);
             }
         }
         if self.sync_ready() && self.sync.job.is_none() {
-            if self.settings().sync.when == "interval" && self.sync.at.is_none() {
+            if matches!(self.settings().sync.when.as_str(), "interval" | "save") && self.sync.at.is_none() {
                 let next = self.sync.last_try.map_or(t, |l| l + 300.0);
                 self.sync.at = Some(next);
             }
@@ -251,15 +270,19 @@ impl App {
 
     /// Lays a sync's outcome over the open folder. A note that changed here while the sync ran
     /// keeps its new text, and the remote text comes in beside it as a conflict copy. A note
-    /// another device deleted stays if it changed here. The next sync sends both up.
-    pub(super) fn apply_sync(&mut self, mut out: Outcome) {
-        // A result for a folder that is no longer open is dropped. Its base is not saved, so the
-        // next sync of that folder starts from the last good record.
-        let Some(root) = self.vault.as_ref().map(|v| v.path.clone()) else { return };
+    /// another device deleted stays if it changed here. The next sync sends both up. Returns
+    /// `false` if the outcome was dropped because the folder or remote changed mid-sync.
+    pub(super) fn apply_sync(&mut self, mut out: Outcome) -> bool {
+        // A result for a folder or remote that is no longer active is dropped. Its base is not
+        // saved, so the next sync starts from the last good record.
+        let Some(root) = self.vault.as_ref().map(|v| v.path.clone()) else { return false };
         if !out.root.as_os_str().is_empty() && out.root != root {
-            return;
+            return false;
         }
-        let failures_before = self.writer.failed.load(std::sync::atomic::Ordering::SeqCst);
+        if !out.remote_id.is_empty() && self.remote().map(|r| r.id(&root)).as_deref() != Some(out.remote_id.as_str()) {
+            return false;
+        }
+        let failures_before = self.writer.sync_failed.load(std::sync::atomic::Ordering::SeqCst);
         let base = out.base.take();
         let hash = |t: &str| super::sign::sha256_hex(t.as_bytes());
         let mut conflicts = out.conflicts;
@@ -278,7 +301,7 @@ impl App {
                 pl.path
             };
             let text = pl.text;
-            let seq = self.writer.send(Op::Write { root: root.clone(), rel: path.clone(), text: text.clone() });
+            let seq = self.writer.send_sync(Op::Write { root: root.clone(), rel: path.clone(), text: text.clone() });
             self.record_write(&path, seq);
             // An unlocked note opens the new sealed text with its key, or locks again.
             if self.unlocked.contains_key(&path) {
@@ -315,7 +338,7 @@ impl App {
             if let Some(v) = &mut self.vault {
                 v.files.remove(&p);
             }
-            let seq = self.writer.send(Op::Delete { root: root.clone(), rel: p.clone() });
+            let seq = self.writer.send_sync(Op::Delete { root: root.clone(), rel: p.clone() });
             self.record_write(&p, seq);
             if self.tabs.contains(&p) {
                 self.close_tab(&p);
@@ -336,11 +359,11 @@ impl App {
             } else {
                 path
             };
-            self.writer.send(Op::WriteBytes { root: root.clone(), rel, bytes });
+            self.writer.send_sync(Op::WriteBytes { root: root.clone(), rel, bytes });
         }
         for (path, seen) in out.image_removes {
             if file_hash(&root.join(&path)).as_deref() == Some(seen.as_str()) {
-                self.writer.send(Op::Delete { root: root.clone(), rel: path });
+                self.writer.send_sync(Op::Delete { root: root.clone(), rel: path });
             }
         }
         if had_images {
@@ -352,14 +375,14 @@ impl App {
             {
                 v.folders.push(f.clone());
                 v.folders.sort();
-                self.writer.send(Op::Mkdir { root: root.clone(), rel: f });
+                self.writer.send_sync(Op::Mkdir { root: root.clone(), rel: f });
                 any = true;
             }
         }
         for f in out.rmdirs {
-            // A note that came in or stayed here keeps its folder. The next sync puts it back.
+            // A note or image that came in or stayed here keeps its folder. The next sync puts it back.
             let known = self.vault.as_ref().is_some_and(|v| v.folders.contains(&f));
-            if known && self.notes_in(&f).is_empty() {
+            if known && self.notes_in(&f).is_empty() && crate::images::list(&root.join(&f)).is_empty() {
                 self.remove_folder(&f);
                 any = true;
             }
@@ -393,6 +416,7 @@ impl App {
         if any {
             self.rebuild_names_pub();
         }
+        true
     }
 
     /// The status bar's sync label, or None when sync is off.

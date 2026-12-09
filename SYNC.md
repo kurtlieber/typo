@@ -157,8 +157,12 @@ are gone. A manifest without `pins` gets `pins` only when the result is not empt
 in the base. The app takes the pins that the sync added or removed, compared with the pins it sent.
 A pin that changed on the device during the sync stays changed.
 
-After these steps, read the manifest again, apply the changes of this sync to it, and write it.
-The second read keeps the entries that another device wrote during the sync.
+After the uploads finish, write the manifest with a conditional request (`If-Match` with the
+ETag or generation from the initial read, or `If-None-Match: *` / `ifGenerationMatch=0` when
+creating it). On a version mismatch (412 or 409), read the manifest again, lay this sync's
+changes over it — skipping any delete whose entry already changed to a newer hash, and skipping
+any folder removal if another device added a note inside it — and try again. Delete removed
+remote objects only after the manifest commit succeeds.
 
 Save the new base only after the downloads, the deletes and the folder changes are on disk. It
 holds each path that is in step after this sync. If a local write fails, delete the base. A base
@@ -242,8 +246,9 @@ or a URL that is not valid. Each try signs the request again. Downloads, uploads
 
 - When a notes folder opens. On Android, also when the app comes to the front and when it goes
   to the background.
-- After a save, a delete, a rename, a move or a new folder, when **When to sync** is **On save**.
-  The sync starts 1.5 seconds after the change.
+- After a save, external edit, delete, rename, move or new folder, when **When to sync** is
+  **On save**. The sync debounces to 1.5 seconds after typing pauses, and also checks for remote
+  changes every 5 minutes when idle. Failed automatic syncs retry with exponential backoff.
 - Every 5 minutes, when **When to sync** is **Every 5 min**.
 - When you select **Sync now** in the settings or in the command palette.
 - Each time `typo sync` runs. It syncs one folder with no window and exits, and a device with a

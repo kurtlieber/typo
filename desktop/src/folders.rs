@@ -405,18 +405,24 @@ impl App {
     /// Moves a folder, with every file in it, to `.trash` in the notes folder. Unsaved notes
     /// go to disk first, so the trash holds their last text.
     pub fn delete_folder(&mut self, folder: &str) {
-        self.remove_folder(folder);
+        self.remove_folder_inner(folder, false);
         self.sync_after_save();
     }
 
     /// `delete_folder` without the sync after it, for a delete that came from a sync.
     pub(crate) fn remove_folder(&mut self, folder: &str) {
+        self.remove_folder_inner(folder, true);
+    }
+
+    fn remove_folder_inner(&mut self, folder: &str, from_sync: bool) {
         if folder.is_empty() {
             return;
         }
         let pre = format!("{folder}/");
         let inside = |p: &str| p == folder || p.starts_with(&pre);
-        self.flush_notes();
+        if !from_sync {
+            self.flush_notes();
+        }
         let Some(v) = &mut self.vault else { return };
         let root = v.path.clone();
         let gone: Vec<String> = v.files.keys().filter(|p| inside(p)).cloned().collect();
@@ -425,7 +431,8 @@ impl App {
             v.born.remove(p);
         }
         v.folders.retain(|f| !inside(f));
-        let seq = self.writer.send(Op::DeleteFolder { root, rel: folder.to_string() });
+        let op = Op::DeleteFolder { root, rel: folder.to_string() };
+        let seq = if from_sync { self.writer.send_sync(op) } else { self.writer.send(op) };
         for p in &gone {
             self.record_write(p, seq);
             self.close_tab(p);

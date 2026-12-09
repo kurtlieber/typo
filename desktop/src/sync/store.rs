@@ -6,6 +6,17 @@ use std::time::{Duration, Instant};
 
 use super::sign::{self, SigV4, sha256_hex, uri_encode};
 
+/// The remote version tag of an object, used for conditional manifest writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Version {
+    /// The object did not exist when read (`If-None-Match: *`).
+    Absent,
+    /// The object existed with this ETag or generation (`If-Match`).
+    Tag(String),
+    /// The object existed, but the store gave no version tag (unconditional write).
+    Unknown,
+}
+
 /// Shared by the sync's worker threads, so each call takes `&self`.
 pub trait Store: Send + Sync {
     /// The object's bytes, or None when it does not exist.
@@ -14,6 +25,20 @@ pub trait Store: Send + Sync {
     fn delete(&self, key: &str) -> Result<(), String>;
     /// The bucket or container, for messages.
     fn place(&self) -> String;
+    /// Like `get`, also returning the object's version tag when the store supplies one.
+    fn get_versioned(&self, key: &str) -> Result<(Option<Vec<u8>>, Version), String> {
+        Ok(match self.get(key)? {
+            Some(b) => (Some(b), Version::Unknown),
+            None => (None, Version::Absent),
+        })
+    }
+    /// Conditional `put`: succeeds only if the object still matches `expected`. Returns
+    /// `Ok(false)` on a version mismatch (HTTP 412 / 409) so the caller can re-read and retry.
+    fn put_if(&self, key: &str, body: &[u8], expected: &Version) -> Result<bool, String> {
+        let _ = expected;
+        self.put(key, body)?;
+        Ok(true)
+    }
 }
 
 fn agent() -> ureq::Agent {
@@ -27,16 +52,16 @@ struct Fail {
 }
 
 /// Runs `once` up to 5 times. It tries again after 0.5, 1, 2 and 4 seconds when the service
-/// is busy (429, 500, 502, 503, 504) or the connection failed. Object stores send these now
+/// is busy (408, 429, 500, 502, 503, 504) or the connection failed. Object stores send these now
 /// and then, and one of them must not fail a sync of hundreds of notes.
-fn retry(mut once: impl FnMut() -> Result<(u16, Vec<u8>), Fail>) -> Result<(u16, Vec<u8>), String> {
+fn retry(mut once: impl FnMut() -> Result<(u16, Vec<u8>, Option<String>), Fail>) -> Result<(u16, Vec<u8>, Option<String>), String> {
     let waits = [0.5, 1.0, 2.0, 4.0];
     let scale = if cfg!(test) { 0.002 } else { 1.0 };
     let mut i = 0;
     loop {
         let r = once();
         let again = match &r {
-            Ok((code, _)) => matches!(code, 429 | 500 | 502 | 503 | 504),
+            Ok((code, _, _)) => matches!(code, 408 | 429 | 500 | 502 | 503 | 504),
             Err(f) => f.again,
         };
         if !again || i == waits.len() {
@@ -47,8 +72,9 @@ fn retry(mut once: impl FnMut() -> Result<(u16, Vec<u8>), Fail>) -> Result<(u16,
     }
 }
 
-/// One request: status and body. Transport failures become errors with a plain message.
-fn send(req: ureq::Request, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), Fail> {
+/// One request: status, body, and optional version header (`etag` or `x-goog-generation`).
+/// Transport failures become errors with a plain message.
+fn send(req: ureq::Request, body: Option<&[u8]>, version_header: Option<&str>) -> Result<(u16, Vec<u8>, Option<String>), Fail> {
     let res = match body {
         Some(b) => req.send_bytes(b),
         None => req.call(),
@@ -72,9 +98,10 @@ fn send(req: ureq::Request, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), Fail>
         }
     };
     let code = resp.status();
+    let tag = version_header.and_then(|h| resp.header(h)).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let mut out = Vec::new();
     resp.into_reader().take(256 * 1024 * 1024).read_to_end(&mut out).map_err(|e| Fail { msg: format!("The connection broke: {e}"), again: true })?;
-    Ok((code, out))
+    Ok((code, out, tag))
 }
 
 /// The message for a busy or failing service, the same for every provider.
@@ -138,7 +165,7 @@ impl S3 {
         }
     }
 
-    fn request(&self, method: &str, key: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+    fn request(&self, method: &str, key: &str, body: Option<&[u8]>, cond: Option<&Version>) -> Result<(u16, Vec<u8>, Option<String>), String> {
         let (scheme, host) = match self.endpoint.split_once("://") {
             Some((s, h)) => (s, h.trim_end_matches('/')),
             None => ("https", self.endpoint.as_str()),
@@ -150,37 +177,56 @@ impl S3 {
             (format!("{}.{host}", self.bucket), format!("/{object}"))
         };
         let payload = sha256_hex(body.unwrap_or(&[]));
+        let vh = (method == "GET").then_some("etag");
         retry(|| {
-        let (amz_date, date) = sign::amz_dates(sign::now_secs());
-        let headers = [("host", host.clone()), ("x-amz-content-sha256", payload.clone()), ("x-amz-date", amz_date.clone())];
-        let s = SigV4 { access: &self.access, secret: &self.secret, region: &self.region, service: "s3" };
-        let auth = s.authorization(method, &uri, "", &headers, &payload, &amz_date, &date);
-        let req = self
-            .agent
-            .request(method, &format!("{scheme}://{host}{uri}"))
-            .set("x-amz-content-sha256", &payload)
-            .set("x-amz-date", &amz_date)
-            .set("Authorization", &auth);
-        send(req, body)
+            let (amz_date, date) = sign::amz_dates(sign::now_secs());
+            let headers = [("host", host.clone()), ("x-amz-content-sha256", payload.clone()), ("x-amz-date", amz_date.clone())];
+            let s = SigV4 { access: &self.access, secret: &self.secret, region: &self.region, service: "s3" };
+            let auth = s.authorization(method, &uri, "", &headers, &payload, &amz_date, &date);
+            let mut req = self
+                .agent
+                .request(method, &format!("{scheme}://{host}{uri}"))
+                .set("x-amz-content-sha256", &payload)
+                .set("x-amz-date", &amz_date)
+                .set("Authorization", &auth);
+            match cond {
+                Some(Version::Tag(etag)) => req = req.set("If-Match", etag),
+                Some(Version::Absent) => req = req.set("If-None-Match", "*"),
+                Some(Version::Unknown) | None => {}
+            }
+            send(req, body, vh)
         })
     }
 }
 
 impl Store for S3 {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let (code, body) = self.request("GET", key, None)?;
+        Ok(self.get_versioned(key)?.0)
+    }
+    fn get_versioned(&self, key: &str) -> Result<(Option<Vec<u8>>, Version), String> {
+        let (code, body, tag) = self.request("GET", key, None, None)?;
         match code {
-            200 => Ok(Some(body)),
-            404 if !String::from_utf8_lossy(&body).contains("NoSuchBucket") => Ok(None),
+            200 => Ok((Some(body), tag.map_or(Version::Unknown, Version::Tag))),
+            404 if !String::from_utf8_lossy(&body).contains("NoSuchBucket") => Ok((None, Version::Absent)),
             _ => Err(failure(code, &body, &self.secret_label)),
         }
     }
     fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
-        let (code, resp) = self.request("PUT", key, Some(body))?;
+        let (code, resp, _) = self.request("PUT", key, Some(body), None)?;
         if (200..300).contains(&code) { Ok(()) } else { Err(failure(code, &resp, &self.secret_label)) }
     }
+    fn put_if(&self, key: &str, body: &[u8], expected: &Version) -> Result<bool, String> {
+        let (code, resp, _) = self.request("PUT", key, Some(body), Some(expected))?;
+        if (200..300).contains(&code) {
+            Ok(true)
+        } else if matches!(code, 412 | 409) && !matches!(expected, Version::Unknown) {
+            Ok(false)
+        } else {
+            Err(failure(code, &resp, &self.secret_label))
+        }
+    }
     fn delete(&self, key: &str) -> Result<(), String> {
-        let (code, resp) = self.request("DELETE", key, None)?;
+        let (code, resp, _) = self.request("DELETE", key, None, None)?;
         if (200..300).contains(&code) || code == 404 { Ok(()) } else { Err(failure(code, &resp, &self.secret_label)) }
     }
     fn place(&self) -> String {
@@ -214,7 +260,7 @@ impl Azure {
         Ok(Azure { account, container: container.trim().to_string(), key, sas, prefix: prefix.to_string(), base, agent: agent() })
     }
 
-    fn request(&self, method: &str, key: &str, body: Option<&[u8]>) -> Result<(u16, Vec<u8>), String> {
+    fn request(&self, method: &str, key: &str, body: Option<&[u8]>, cond: Option<&Version>) -> Result<(u16, Vec<u8>, Option<String>), String> {
         let blob = uri_encode(&format!("{}{key}", self.prefix), true);
         let base_path = self.base.split_once("://").map_or("", |(_, rest)| rest.find('/').map_or("", |i| &rest[i..]));
         let path = format!("{}/{}/{blob}", base_path.trim_end_matches('/'), uri_encode(&self.container, false));
@@ -223,41 +269,66 @@ impl Azure {
             url.push('?');
             url.push_str(s);
         }
+        let (if_match, if_none_match) = match cond {
+            Some(Version::Tag(etag)) => (etag.as_str(), ""),
+            Some(Version::Absent) => ("", "*"),
+            Some(Version::Unknown) | None => ("", ""),
+        };
+        let vh = (method == "GET").then_some("etag");
         retry(|| {
-        let date = sign::rfc1123(sign::now_secs());
-        let mut x_ms = vec![("x-ms-date", date), ("x-ms-version", "2021-08-06".to_string())];
-        if method == "PUT" {
-            x_ms.push(("x-ms-blob-type", "BlockBlob".to_string()));
-        }
-        let mut req = self.agent.request(method, &url);
-        for (k, v) in &x_ms {
-            req = req.set(k, v);
-        }
-        if let Some(k) = &self.key {
-            let len = body.map_or(String::new(), |b| if b.is_empty() { String::new() } else { b.len().to_string() });
-            let auth = sign::azure_shared_key(k, &self.account, method, &len, &x_ms, &format!("/{}{path}", self.account));
-            req = req.set("Authorization", &auth);
-        }
-        send(req, body)
+            let date = sign::rfc1123(sign::now_secs());
+            let mut x_ms = vec![("x-ms-date", date), ("x-ms-version", "2021-08-06".to_string())];
+            if method == "PUT" {
+                x_ms.push(("x-ms-blob-type", "BlockBlob".to_string()));
+            }
+            let mut req = self.agent.request(method, &url);
+            for (k, v) in &x_ms {
+                req = req.set(k, v);
+            }
+            if !if_match.is_empty() {
+                req = req.set("If-Match", if_match);
+            }
+            if !if_none_match.is_empty() {
+                req = req.set("If-None-Match", if_none_match);
+            }
+            if let Some(k) = &self.key {
+                let len = body.map_or(String::new(), |b| if b.is_empty() { String::new() } else { b.len().to_string() });
+                let auth = sign::azure_shared_key(k, &self.account, method, &len, if_match, if_none_match, &x_ms, &format!("/{}{path}", self.account));
+                req = req.set("Authorization", &auth);
+            }
+            send(req, body, vh)
         })
     }
 }
 
 impl Store for Azure {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let (code, body) = self.request("GET", key, None)?;
+        Ok(self.get_versioned(key)?.0)
+    }
+    fn get_versioned(&self, key: &str) -> Result<(Option<Vec<u8>>, Version), String> {
+        let (code, body, tag) = self.request("GET", key, None, None)?;
         match code {
-            200 => Ok(Some(body)),
-            404 if !String::from_utf8_lossy(&body).contains("ContainerNotFound") => Ok(None),
+            200 => Ok((Some(body), tag.map_or(Version::Unknown, Version::Tag))),
+            404 if !String::from_utf8_lossy(&body).contains("ContainerNotFound") => Ok((None, Version::Absent)),
             _ => Err(failure(code, &body, if self.sas.is_some() { "SAS token" } else { "account key" })),
         }
     }
     fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
-        let (code, resp) = self.request("PUT", key, Some(body))?;
+        let (code, resp, _) = self.request("PUT", key, Some(body), None)?;
         if (200..300).contains(&code) { Ok(()) } else { Err(failure(code, &resp, if self.sas.is_some() { "SAS token" } else { "account key" })) }
     }
+    fn put_if(&self, key: &str, body: &[u8], expected: &Version) -> Result<bool, String> {
+        let (code, resp, _) = self.request("PUT", key, Some(body), Some(expected))?;
+        if (200..300).contains(&code) {
+            Ok(true)
+        } else if matches!(code, 412 | 409) && !matches!(expected, Version::Unknown) {
+            Ok(false)
+        } else {
+            Err(failure(code, &resp, if self.sas.is_some() { "SAS token" } else { "account key" }))
+        }
+    }
     fn delete(&self, key: &str) -> Result<(), String> {
-        let (code, resp) = self.request("DELETE", key, None)?;
+        let (code, resp, _) = self.request("DELETE", key, None, None)?;
         if (200..300).contains(&code) || code == 404 { Ok(()) } else { Err(failure(code, &resp, "account key")) }
     }
     fn place(&self) -> String {
@@ -317,7 +388,7 @@ impl Gcs {
         let sig = signer.sign(body.as_bytes()).to_vec();
         let jwt = format!("{body}.{}", b64(&sig));
         let form = format!("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion={jwt}");
-        let (code, resp) = retry(|| send(self.agent.post(&self.token_uri).set("Content-Type", "application/x-www-form-urlencoded"), Some(form.as_bytes())))?;
+        let (code, resp, _) = retry(|| send(self.agent.post(&self.token_uri).set("Content-Type", "application/x-www-form-urlencoded"), Some(form.as_bytes()), None))?;
         if code != 200 {
             return Err(format!("Google refused the service account key ({code}). Check that the key is current."));
         }
@@ -335,32 +406,50 @@ impl Gcs {
 
 impl Store for Gcs {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.get_versioned(key)?.0)
+    }
+    fn get_versioned(&self, key: &str) -> Result<(Option<Vec<u8>>, Version), String> {
         let t = self.token()?;
-        let (code, body) = retry(|| send(self.agent.get(&format!("{}?alt=media", self.object_url(key))).set("Authorization", &format!("Bearer {t}")), None))?;
+        let (code, body, ver) = retry(|| send(self.agent.get(&format!("{}?alt=media", self.object_url(key))).set("Authorization", &format!("Bearer {t}")), None, Some("x-goog-generation")))?;
         if let Some(msg) = busy(code) {
             return Err(msg);
         }
         match code {
-            200 => Ok(Some(body)),
-            404 if !String::from_utf8_lossy(&body).contains("bucket does not exist") => Ok(None),
+            200 => Ok((Some(body), ver.map_or(Version::Unknown, Version::Tag))),
+            404 if !String::from_utf8_lossy(&body).contains("bucket does not exist") => Ok((None, Version::Absent)),
             404 => Err("The bucket does not exist. Check the bucket name.".into()),
             401 | 403 => Err(format!("Access denied ({code}). Give the service account the Storage Object Admin role on the bucket.")),
             _ => Err(format!("Google Cloud answered {code}.")),
         }
     }
     fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
+        let _ = self.put_if(key, body, &Version::Unknown)?;
+        Ok(())
+    }
+    fn put_if(&self, key: &str, body: &[u8], expected: &Version) -> Result<bool, String> {
         let t = self.token()?;
-        let url = format!(
+        let mut url = format!(
             "https://storage.googleapis.com/upload/storage/v1/b/{}/o?uploadType=media&name={}",
             uri_encode(&self.bucket, false),
             uri_encode(&format!("{}{key}", self.prefix), false)
         );
-        let (code, _) = retry(|| send(self.agent.post(&url).set("Authorization", &format!("Bearer {t}")).set("Content-Type", "application/octet-stream"), Some(body)))?;
-        if (200..300).contains(&code) { Ok(()) } else { Err(busy(code).unwrap_or_else(|| format!("Google Cloud refused the upload ({code})."))) }
+        match expected {
+            Version::Tag(ver) => url.push_str(&format!("&ifGenerationMatch={}", uri_encode(ver, false))),
+            Version::Absent => url.push_str("&ifGenerationMatch=0"),
+            Version::Unknown => {}
+        }
+        let (code, _, _) = retry(|| send(self.agent.post(&url).set("Authorization", &format!("Bearer {t}")).set("Content-Type", "application/octet-stream"), Some(body), None))?;
+        if (200..300).contains(&code) {
+            Ok(true)
+        } else if matches!(code, 412 | 409) && !matches!(expected, Version::Unknown) {
+            Ok(false)
+        } else {
+            Err(busy(code).unwrap_or_else(|| format!("Google Cloud refused the upload ({code}).")))
+        }
     }
     fn delete(&self, key: &str) -> Result<(), String> {
         let t = self.token()?;
-        let (code, _) = retry(|| send(self.agent.delete(&self.object_url(key)).set("Authorization", &format!("Bearer {t}")), None))?;
+        let (code, _, _) = retry(|| send(self.agent.delete(&self.object_url(key)).set("Authorization", &format!("Bearer {t}")), None, None))?;
         if (200..300).contains(&code) || code == 404 { Ok(()) } else { Err(busy(code).unwrap_or_else(|| format!("Google Cloud refused the delete ({code})."))) }
     }
     fn place(&self) -> String {
