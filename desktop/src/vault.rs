@@ -113,35 +113,36 @@ pub enum Op {
 /// Disk work runs on this thread in the order it was sent. Errors land in `errors`.
 #[derive(Clone)]
 pub struct Writer {
-    tx: Sender<(u64, Op)>,
+    tx: Sender<(u64, bool, Op)>,
     next_seq: Arc<AtomicU64>,
     done_seq: Arc<AtomicU64>,
     pub errors: Arc<Mutex<Vec<String>>>,
-    /// How many operations failed since the start. It only goes up.
-    pub failed: Arc<AtomicUsize>,
+    /// How many sync-initiated disk operations failed since the start. `SaveSyncBase` checks
+    /// this so an unrelated local-file or settings error never wipes the vault's sync base record.
+    pub sync_failed: Arc<AtomicUsize>,
 }
 
 impl Writer {
     pub fn start(waker: Option<rune::Waker>) -> Writer {
-        let (tx, rx) = channel::<(u64, Op)>();
+        let (tx, rx) = channel::<(u64, bool, Op)>();
         let next_seq = Arc::new(AtomicU64::new(0));
         let done_seq = Arc::new(AtomicU64::new(0));
         let done_seq2 = done_seq.clone();
         let errors: Arc<Mutex<Vec<String>>> = Arc::default();
         let errs = errors.clone();
-        let failed: Arc<AtomicUsize> = Arc::default();
-        let failed2 = failed.clone();
+        let sync_failed: Arc<AtomicUsize> = Arc::default();
+        let sync_failed2 = sync_failed.clone();
         std::thread::Builder::new()
             .name("typo-writer".into())
             .spawn(move || {
-                while let Ok((seq, op)) = rx.recv() {
+                while let Ok((seq, is_sync, op)) = rx.recv() {
                     if let Op::Barrier(done) = &op {
                         done_seq2.store(seq, Ordering::Release);
                         let _ = done.send(());
                         continue;
                     }
                     if let Op::SaveSyncBase { path, bytes, failures_before } = &op {
-                        let r = if failed2.load(Ordering::SeqCst) > *failures_before {
+                        let r = if sync_failed2.load(Ordering::SeqCst) > *failures_before {
                             std::fs::remove_file(path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
                         } else {
                             write_atomic(path, bytes)
@@ -153,7 +154,9 @@ impl Writer {
                         continue;
                     }
                     if let Err(e) = apply(&op) {
-                        failed2.fetch_add(1, Ordering::SeqCst);
+                        if is_sync {
+                            sync_failed2.fetch_add(1, Ordering::SeqCst);
+                        }
                         let what = match &op {
                             Op::Write { rel, .. } | Op::WriteBytes { rel, .. } | Op::Delete { rel, .. } | Op::DeleteFolder { rel, .. } | Op::Mkdir { rel, .. } => rel.clone(),
                             Op::WriteAbs { path, .. } => crate::store::tilde(path),
@@ -172,12 +175,20 @@ impl Writer {
                 }
             })
             .ok();
-        Writer { tx, next_seq, done_seq, errors, failed }
+        Writer { tx, next_seq, done_seq, errors, sync_failed }
     }
 
     pub fn send(&self, op: Op) -> u64 {
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.tx.send((seq, op));
+        let _ = self.tx.send((seq, false, op));
+        seq
+    }
+
+    /// Sends a disk operation that belongs to a sync outcome; its failures trigger base removal
+    /// in `Op::SaveSyncBase`.
+    pub fn send_sync(&self, op: Op) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.tx.send((seq, true, op));
         seq
     }
 
@@ -192,14 +203,30 @@ impl Writer {
     }
 }
 
+/// Unique temp filename beside `path`, hidden so watchers skip it and collision-free across
+/// overlapping processes.
+fn tmp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    path.with_file_name(format!(".{name}.{}.{n}.typo-tmp", std::process::id()))
+}
+
 /// Writes a file through a temporary file next to it and a rename, so a reader never sees half.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    let tmp = tmp_path(path);
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Writes a note atomically: a temporary file next to it, then a rename.
@@ -210,8 +237,7 @@ pub fn write_note(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
 /// Writes an arbitrary local file atomically when possible, preserving existing permissions.
 pub fn write_abs(path: &Path, text: &str) -> std::io::Result<()> {
     let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let tmp = path.with_file_name(format!(".{name}.typo-tmp"));
+    let tmp = tmp_path(path);
     if std::fs::write(&tmp, text).is_ok() {
         if let Some(p) = perms {
             let _ = std::fs::set_permissions(&tmp, p);
@@ -242,15 +268,7 @@ impl Writer {
 
 pub(crate) fn apply(op: &Op) -> std::io::Result<()> {
     match op {
-        Op::Write { root, rel, text } => {
-            let p = root.join(rel);
-            if let Some(d) = p.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            let tmp = p.with_file_name(format!(".{}.typo-tmp", p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
-            std::fs::write(&tmp, text)?;
-            std::fs::rename(&tmp, &p)
-        }
+        Op::Write { root, rel, text } => write_atomic(&root.join(rel), text.as_bytes()),
         Op::WriteAbs { path, text } => write_abs(path, text),
         Op::Rename { root, from, to } => {
             let dst = root.join(to);
@@ -263,6 +281,9 @@ pub(crate) fn apply(op: &Op) -> std::io::Result<()> {
         Op::Delete { root, rel } => {
             // Move the file to `.trash` inside the folder, so it can come back.
             let src = root.join(rel);
+            if !src.exists() {
+                return Ok(());
+            }
             let trash = root.join(".trash");
             std::fs::create_dir_all(&trash)?;
             let name = rel.replace('/', " - ");

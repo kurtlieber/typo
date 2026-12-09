@@ -50,24 +50,49 @@ fn usage() -> i32 {
     2
 }
 
-/// One sync, applied to the disk. A sync that made conflict copies runs again at once, so every
-/// device gets both versions.
+/// One sync, applied to the disk. A sync that made conflict copies on disk runs again at once,
+/// so every device gets both versions. Serializes concurrent `typo sync` runs on the same folder
+/// with a file lock beside the base record.
 pub fn sync(r: &Remote, root: &Path, device: &str) -> Result<String, String> {
+    let _lock = lock_sync(r, root)?;
     let mut msg = String::new();
     for round in 0..2 {
         let out = super::run(r, root, device, &super::base_pins(r, root))?;
         let place = out.place.clone();
         let (down, up) = (out.pulls.len() + out.image_pulls.len(), out.uploaded);
+        let pre_conflicts = out.conflicts.len();
         let conflicts = apply_outcome(root, out)?;
         if round == 0 {
             msg = format!("Synced {} with {place}: {down} down, {up} up.", crate::store::tilde(root));
         }
-        if conflicts.is_empty() {
+        if !conflicts.is_empty() {
+            msg.push_str(&format!(" Kept both versions of: {}.", conflicts.join(", ")));
+        }
+        // Only run a second round when `apply_outcome` created new local conflict copies (due to
+        // a file changing on disk while the sync ran): conflicts from `Step::Both` / case
+        // collisions were already uploaded in round 0.
+        if conflicts.len() <= pre_conflicts {
             break;
         }
-        msg.push_str(&format!(" Kept both versions of: {}.", conflicts.join(", ")));
     }
     Ok(msg)
+}
+
+fn lock_sync(r: &Remote, root: &Path) -> Result<Option<std::fs::File>, String> {
+    let Some(bp) = super::base_path(r, root) else { return Ok(None) };
+    let lock_path = bp.with_extension("lock");
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not create sync lock directory: {e}"))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("could not open sync lock: {e}"))?;
+    file.lock().map_err(|e| format!("could not lock sync folder: {e}"))?;
+    Ok(Some(file))
 }
 
 fn note_hash(p: &Path) -> Option<String> {
@@ -135,9 +160,10 @@ pub fn apply_outcome(root: &Path, mut out: Outcome) -> Result<Vec<String>, Strin
     for f in out.mkdirs {
         run(Op::Mkdir { root: root.to_path_buf(), rel: f });
     }
-    // A folder keeps a note that came in or stayed here. The next sync puts the folder back.
+    // A folder keeps a note or image that came in or stayed here. The next sync puts the folder back.
     for f in out.rmdirs {
-        let empty = crate::vault::load(&root.join(&f)).is_ok_and(|v| v.files.is_empty());
+        let dir = root.join(&f);
+        let empty = crate::vault::load(&dir).is_ok_and(|v| v.files.is_empty()) && crate::images::list(&dir).is_empty();
         if empty {
             run(Op::DeleteFolder { root: root.to_path_buf(), rel: f });
         }

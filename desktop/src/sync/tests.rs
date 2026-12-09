@@ -11,9 +11,32 @@ impl Store for Mem {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(self.0.lock().unwrap().get(key).cloned())
     }
+    fn get_versioned(&self, key: &str) -> Result<(Option<Vec<u8>>, Version), String> {
+        Ok(match self.0.lock().unwrap().get(key).cloned() {
+            Some(b) => {
+                let tag = format!("\"{}\"", sign::sha256_hex(&b));
+                (Some(b), Version::Tag(tag))
+            }
+            None => (None, Version::Absent),
+        })
+    }
     fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
         self.0.lock().unwrap().insert(key.to_string(), body.to_vec());
         Ok(())
+    }
+    fn put_if(&self, key: &str, body: &[u8], expected: &Version) -> Result<bool, String> {
+        let mut map = self.0.lock().unwrap();
+        let cur = map.get(key).map(|b| format!("\"{}\"", sign::sha256_hex(b)));
+        let ok = match expected {
+            Version::Absent => cur.is_none(),
+            Version::Tag(t) => cur.as_deref() == Some(t.as_str()),
+            Version::Unknown => true,
+        };
+        if !ok {
+            return Ok(false);
+        }
+        map.insert(key.to_string(), body.to_vec());
+        Ok(true)
     }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.0.lock().unwrap().remove(key);
@@ -212,28 +235,45 @@ fn s3_server_failing(secret: &'static str, fail_every: usize) -> (String, Object
                     let s = sign::SigV4 { access: "test", secret, region: &region, service: "s3" };
                     let want = s.authorization(&method, &path, "", &signed, &h("x-amz-content-sha256"), &date, &date[..8.min(date.len())]);
                     let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    let (code, out): (u16, Vec<u8>) = if fail_every > 0 && n % fail_every == 0 {
-                        (504, b"<html><body><h1>504 Gateway Time-out</h1></body></html>".to_vec())
+                    let (code, out, etag): (u16, Vec<u8>, Option<String>) = if fail_every > 0 && n % fail_every == 0 {
+                        (504, b"<html><body><h1>504 Gateway Time-out</h1></body></html>".to_vec(), None)
                     } else if auth != want || h("x-amz-content-sha256") != sign::sha256_hex(&body) {
-                        (403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>".to_vec())
+                        (403, b"<Error><Code>SignatureDoesNotMatch</Code></Error>".to_vec(), None)
                     } else if !path.starts_with("/notes/") {
-                        (404, b"<Error><Code>NoSuchBucket</Code></Error>".to_vec())
+                        (404, b"<Error><Code>NoSuchBucket</Code></Error>".to_vec(), None)
                     } else {
                         let mut o = objects.lock().unwrap();
                         match method.as_str() {
-                            "GET" => o.get(&path).map_or((404, b"<Error><Code>NoSuchKey</Code></Error>".to_vec()), |b| (200, b.clone())),
+                            "GET" => match o.get(&path) {
+                                Some(b) => (200, b.clone(), Some(format!("\"{}\"", sign::sha256_hex(b)))),
+                                None => (404, b"<Error><Code>NoSuchKey</Code></Error>".to_vec(), None),
+                            },
                             "PUT" => {
-                                o.insert(path.clone(), body);
-                                (200, Vec::new())
+                                let cur_etag = o.get(&path).map(|b| format!("\"{}\"", sign::sha256_hex(b)));
+                                let if_match = headers.get("if-match");
+                                let if_none_match = headers.get("if-none-match");
+                                let ok = match (if_match, if_none_match) {
+                                    (Some(want), _) => cur_etag.as_deref() == Some(want.as_str()),
+                                    (_, Some(v)) if v == "*" => cur_etag.is_none(),
+                                    _ => true,
+                                };
+                                if !ok {
+                                    (412, b"<Error><Code>PreconditionFailed</Code></Error>".to_vec(), None)
+                                } else {
+                                    let tag = format!("\"{}\"", sign::sha256_hex(&body));
+                                    o.insert(path.clone(), body);
+                                    (200, Vec::new(), Some(tag))
+                                }
                             }
                             "DELETE" => {
                                 o.remove(&path);
-                                (204, Vec::new())
+                                (204, Vec::new(), None)
                             }
-                            _ => (405, Vec::new()),
+                            _ => (405, Vec::new(), None),
                         }
                     };
-                    let head = format!("HTTP/1.1 {code} X\r\nContent-Length: {}\r\n\r\n", out.len());
+                    let etag_hdr = etag.map_or(String::new(), |t| format!("ETag: {t}\r\n"));
+                    let head = format!("HTTP/1.1 {code} X\r\n{etag_hdr}Content-Length: {}\r\n\r\n", out.len());
                     if w.write_all(head.as_bytes()).and_then(|_| w.write_all(&out)).is_err() {
                         return;
                     }
@@ -704,8 +744,14 @@ impl Store for Racy {
         }
         self.inner.get(key)
     }
+    fn get_versioned(&self, key: &str) -> Result<(Option<Vec<u8>>, Version), String> {
+        self.inner.get_versioned(key)
+    }
     fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
         self.inner.put(key, body)
+    }
+    fn put_if(&self, key: &str, body: &[u8], expected: &Version) -> Result<bool, String> {
+        self.inner.put_if(key, body, expected)
     }
     fn delete(&self, key: &str) -> Result<(), String> {
         self.inner.delete(key)
@@ -713,6 +759,228 @@ impl Store for Racy {
     fn place(&self) -> String {
         "mem".into()
     }
+}
+
+/// A bucket that runs `hook` once right before the first conditional manifest write (`put_if`):
+/// another device finishes syncing in the gap between this device's manifest read and its commit.
+struct RacyManifest {
+    inner: Mem,
+    hook: Mutex<Option<Box<dyn FnOnce(&Mem) + Send>>>,
+}
+
+impl Store for RacyManifest {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.get(key)
+    }
+    fn get_versioned(&self, key: &str) -> Result<(Option<Vec<u8>>, Version), String> {
+        self.inner.get_versioned(key)
+    }
+    fn put(&self, key: &str, body: &[u8]) -> Result<(), String> {
+        self.inner.put(key, body)
+    }
+    fn put_if(&self, key: &str, body: &[u8], expected: &Version) -> Result<bool, String> {
+        if key.starts_with(".quire/manifest") {
+            if let Some(h) = self.hook.lock().unwrap().take() {
+                h(&self.inner);
+            }
+        }
+        self.inner.put_if(key, body, expected)
+    }
+    fn delete(&self, key: &str) -> Result<(), String> {
+        self.inner.delete(key)
+    }
+    fn place(&self) -> String {
+        "mem".into()
+    }
+}
+
+#[test]
+fn concurrent_manifest_uploads_keep_both_notes() {
+    for encrypt in [false, true] {
+        let mut bucket = Mem::default();
+        let r = remote(encrypt);
+        let tag = format!("cas-{encrypt}");
+        let (laptop, server) = (Device::new(&tag, "laptop"), Device::new(&tag, "server"));
+        laptop.write("Seed.md", "seed");
+        laptop.sync(&mut bucket, &r);
+        server.sync(&mut bucket, &r);
+
+        // Both devices create different notes. Before laptop commits its manifest, server syncs
+        // and advances the manifest ETag. Laptop must hit 412, re-read, and merge both notes.
+        laptop.write("FromLaptop.md", "laptop");
+        server.write("FromServer.md", "server");
+        let racy = RacyManifest {
+            inner: bucket.clone(),
+            hook: Mutex::new(Some(Box::new({
+                let (root, base, r) = (server.root.clone(), server.base.clone(), r.clone());
+                move |m: &Mem| {
+                    run_with(m, &r, &root, "server", &base).unwrap().save_base().unwrap();
+                }
+            }))),
+        };
+        let out = run_with(&racy, &r, &laptop.root, laptop.name, &laptop.base).unwrap();
+        out.save_base().unwrap();
+        assert_eq!(out.uploaded, 1);
+
+        // Neither device loses its note on the following syncs.
+        server.sync(&mut bucket, &r);
+        laptop.sync(&mut bucket, &r);
+        assert_eq!(server.read("FromLaptop.md").as_deref(), Some("laptop"));
+        assert_eq!(server.read("FromServer.md").as_deref(), Some("server"));
+        assert_eq!(laptop.read("FromLaptop.md").as_deref(), Some("laptop"));
+        assert_eq!(laptop.read("FromServer.md").as_deref(), Some("server"));
+    }
+}
+
+#[test]
+fn concurrent_delete_does_not_clobber_newer_edit() {
+    for encrypt in [false, true] {
+        let mut bucket = Mem::default();
+        let r = remote(encrypt);
+        let tag = format!("delrace-{encrypt}");
+        let (laptop, server) = (Device::new(&tag, "laptop"), Device::new(&tag, "server"));
+        laptop.write("Note.md", "v1");
+        laptop.sync(&mut bucket, &r);
+        server.sync(&mut bucket, &r);
+
+        // Server deletes Note.md, while laptop edits it to v2 and commits just before server's
+        // manifest write. Server must not remove Note.md from the manifest or delete v2's object.
+        std::fs::remove_file(server.root.join("Note.md")).unwrap();
+        let racy = RacyManifest {
+            inner: bucket.clone(),
+            hook: Mutex::new(Some(Box::new({
+                let (root, base, r) = (laptop.root.clone(), laptop.base.clone(), r.clone());
+                move |m: &Mem| {
+                    std::fs::write(root.join("Note.md"), "v2").unwrap();
+                    run_with(m, &r, &root, "laptop", &base).unwrap().save_base().unwrap();
+                }
+            }))),
+        };
+        let out = run_with(&racy, &r, &server.root, server.name, &server.base).unwrap();
+        assert_eq!(out.deleted_remote, 0, "newer edit must not be deleted (encrypt={encrypt})");
+        out.save_base().unwrap();
+
+        // Next sync: server pulls v2, and laptop keeps v2 without it getting trashed.
+        server.sync(&mut bucket, &r);
+        laptop.sync(&mut bucket, &r);
+        assert_eq!(server.read("Note.md").as_deref(), Some("v2"));
+        assert_eq!(laptop.read("Note.md").as_deref(), Some("v2"));
+    }
+}
+
+#[test]
+fn case_collision_keeps_both_notes_on_case_insensitive_device() {
+    let mut bucket = Mem::default();
+    let r = remote(true);
+    let (linux, mac) = (Device::new("case", "linux"), Device::new("case", "mac"));
+    linux.write("Todo.md", "upper");
+    linux.write("todo.md", "lower");
+    linux.sync(&mut bucket, &r);
+
+    // Mac already has Todo.md, or downloads both on first sync: case-insensitive sync keeps
+    // Todo.md and turns the colliding todo.md into a conflict copy while removing todo.md remotely.
+    let out = run_with_opts(&bucket, &r, &mac.root, mac.name, &mac.base, &BTreeSet::new(), true).unwrap();
+    assert_eq!(out.conflicts, vec!["todo (conflict linux).md".to_string()]);
+    assert_eq!(out.deleted_remote, 1);
+    headless::apply_outcome(&mac.root, out).unwrap();
+    assert_eq!(mac.read("Todo.md").as_deref(), Some("upper"));
+    assert_eq!(mac.read("todo (conflict linux).md").as_deref(), Some("lower"));
+
+    // Linux converges: pulls the conflict copy and moves the colliding lowercase file to .trash.
+    let lout = run_with_opts(&bucket, &r, &linux.root, linux.name, &linux.base, &BTreeSet::new(), false).unwrap();
+    headless::apply_outcome(&linux.root, lout).unwrap();
+    assert_eq!(linux.read("Todo.md").as_deref(), Some("upper"));
+    assert_eq!(linux.read("todo (conflict linux).md").as_deref(), Some("lower"));
+    assert!(linux.read("todo.md").is_none());
+}
+
+#[test]
+fn missing_object_during_download_does_not_resurrect_deleted_note() {
+    let mut bucket = Mem::default();
+    let r = remote(false);
+    let (laptop, server) = (Device::new("del404", "laptop"), Device::new("del404", "server"));
+    laptop.write("Gone.md", "v1");
+    laptop.sync(&mut bucket, &r);
+    server.sync(&mut bucket, &r);
+    // Laptop updates to v2 so server decides Step::Down, then laptop deletes Gone.md before server's GET.
+    laptop.write("Gone.md", "v2");
+    laptop.sync(&mut bucket, &r);
+    let racy = Racy {
+        inner: bucket.clone(),
+        hook: Mutex::new(Some(Box::new({
+            let (root, base, r) = (laptop.root.clone(), laptop.base.clone(), r.clone());
+            move |m: &Mem| {
+                std::fs::remove_file(root.join("Gone.md")).unwrap();
+                run_with(m, &r, &root, "laptop", &base).unwrap().save_base().unwrap();
+            }
+        }))),
+    };
+    let out = run_with(&racy, &r, &server.root, server.name, &server.base).unwrap();
+    headless::apply_outcome(&server.root, out).unwrap();
+    // Next sync: server must remove Gone.md locally instead of resurrecting v1.
+    let out2 = server.sync(&mut bucket, &r);
+    assert_eq!(out2.uploaded, 0);
+    assert_eq!(out2.removes.len(), 1);
+    assert!(server.read("Gone.md").is_none());
+}
+
+#[test]
+fn unrelated_writer_error_does_not_wipe_sync_base() {
+    let dir = std::env::temp_dir().join(format!("typo-base-iso-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base_path = dir.join("base.json");
+    let writer = crate::vault::Writer::start(None);
+    let failures_before = writer.sync_failed.load(std::sync::atomic::Ordering::SeqCst);
+    // Queue an unrelated non-sync failure (writing to a path whose parent is a file).
+    let blocker = dir.join("file");
+    std::fs::write(&blocker, "x").unwrap();
+    writer.send(crate::vault::Op::WriteAbs { path: blocker.join("child.txt"), text: "fail".into() });
+    // Queue a sync op that succeeds (including Op::Delete on an already-missing file) + SaveSyncBase.
+    writer.send_sync(crate::vault::Op::Delete { root: dir.clone(), rel: "already-gone.md".into() });
+    writer.send(crate::vault::Op::SaveSyncBase { path: base_path.clone(), bytes: b"{}".to_vec(), failures_before });
+    writer.wait(std::time::Duration::from_secs(5));
+    assert!(!writer.errors.lock().unwrap().is_empty());
+    assert_eq!(writer.sync_failed.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(base_path.is_file(), "unrelated writer error must not delete sync base");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sync_debounce_backoff_and_remote_switch_guard() {
+    let dir = std::env::temp_dir().join(format!("typo-sync-sched-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("A.md"), "hello").unwrap();
+
+    let writer = crate::vault::Writer::start(None);
+    let mut app = crate::app::App::blank(crate::store::Persist::default(), writer);
+    app.load_vault(&dir).unwrap();
+    let sy = &mut app.persist.settings.sync;
+    sy.provider = "custom".into();
+    sy.cfg.insert("custom".into(), custom("http://127.0.0.1:1", "notes", "sec", false).cfg);
+    sy.when = "save".into();
+    sy.connected = true;
+
+    // 1. Debounce: repeated saves push sync.at forward instead of keeping the earliest deadline.
+    app.now.set(10.0);
+    app.sync_after_save();
+    app.now.set(11.0);
+    app.sync_after_save();
+    let due = app.sync.at_for_test();
+    assert_eq!(due, Some(12.5), "sync_after_save should debounce to 1.5s after latest save");
+
+    // 2. Remote switch guard: an outcome for a different remote_id is dropped.
+    let stale = Outcome {
+        root: dir.clone(),
+        remote_id: "old-remote-id".into(),
+        pulls: vec![Pull { path: "A.md".into(), text: "wrong remote".into(), seen: Some(sign::sha256_hex(b"hello")), device: "other".into() }],
+        ..Default::default()
+    };
+    assert!(!app.apply_sync(stale));
+    assert_eq!(app.files().get("A.md").map(String::as_str), Some("hello"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

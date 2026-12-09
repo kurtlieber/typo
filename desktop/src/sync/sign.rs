@@ -104,14 +104,24 @@ impl SigV4<'_> {
 }
 
 /// Azure Shared Key: the signature over the request's fixed fields, its `x-ms-*` headers and
-/// its resource. `content_length` is empty for a request with no body.
-pub fn azure_shared_key(key: &[u8], account: &str, method: &str, content_length: &str, x_ms: &[(&str, String)], resource: &str) -> String {
+/// its resource. `content_length`, `if_match` and `if_none_match` are empty when absent.
+#[allow(clippy::too_many_arguments)]
+pub fn azure_shared_key(
+    key: &[u8],
+    account: &str,
+    method: &str,
+    content_length: &str,
+    if_match: &str,
+    if_none_match: &str,
+    x_ms: &[(&str, String)],
+    resource: &str,
+) -> String {
     let mut hs: Vec<(String, &str)> = x_ms.iter().map(|(k, v)| (k.to_lowercase(), v.as_str())).collect();
     hs.sort_by(|a, b| a.0.cmp(&b.0));
     let canonical_headers: String = hs.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
     // VERB, Content-Encoding, Content-Language, Content-Length, Content-MD5, Content-Type, Date,
     // If-Modified-Since, If-Match, If-None-Match, If-Unmodified-Since, Range.
-    let to_sign = format!("{method}\n\n\n{content_length}\n\n\n\n\n\n\n\n\n{canonical_headers}{resource}");
+    let to_sign = format!("{method}\n\n\n{content_length}\n\n\n\n\n{if_match}\n{if_none_match}\n\n\n{canonical_headers}{resource}");
     use base64::Engine;
     let sig = base64::engine::general_purpose::STANDARD.encode(hmac(key, to_sign.as_bytes()));
     format!("SharedKey {account}:{sig}")

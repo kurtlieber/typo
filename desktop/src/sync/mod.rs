@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::md;
-use store::Store;
+use store::{Store, Version};
 
 const FORMAT: &str = ".quire/format.json";
 
@@ -40,7 +40,7 @@ impl Remote {
     }
 
     /// A stable id for this folder on this store, for the last-sync record.
-    fn id(&self, root: &Path) -> String {
+    pub(crate) fn id(&self, root: &Path) -> String {
         let key = format!("{}|{}|{}|{}|{}", root.display(), self.provider, self.val("bucket", ""), self.val("container", ""), self.prefix);
         sign::sha256_hex(key.as_bytes())[..20].to_string()
     }
@@ -211,6 +211,9 @@ pub struct Outcome {
     pub place: String,
     /// The notes folder this sync ran on.
     pub root: PathBuf,
+    /// Stable id of the remote (folder + provider + bucket + prefix) this sync ran against.
+    /// The app drops the outcome if the user switched remotes while the sync was in flight.
+    pub remote_id: String,
     /// The pins after this sync. The app adds and removes what changed from the pins it sent.
     pub pins: Option<BTreeSet<String>>,
     /// The new base record and where it goes. The app saves it after it applied the rest, so
@@ -277,21 +280,27 @@ fn manifest_key(keys: &Option<crypto::Keys>) -> &'static str {
 }
 
 fn read_manifest(store: &dyn Store, keys: &Option<crypto::Keys>) -> Result<Manifest, String> {
-    let Some(bytes) = store.get(manifest_key(keys))? else { return Ok(Manifest { version: 1, ..Default::default() }) };
+    Ok(read_manifest_versioned(store, keys)?.0)
+}
+
+fn read_manifest_versioned(store: &dyn Store, keys: &Option<crypto::Keys>) -> Result<(Manifest, Version), String> {
+    let (found, ver) = store.get_versioned(manifest_key(keys))?;
+    let Some(bytes) = found else { return Ok((Manifest { version: 1, ..Default::default() }, ver)) };
     let plain = match keys {
         Some(k) => crypto::open(k, &bytes)?,
         None => bytes,
     };
-    serde_json::from_slice(&plain).map_err(|_| "The remote manifest could not be read.".to_string())
+    let m = serde_json::from_slice(&plain).map_err(|_| "The remote manifest could not be read.".to_string())?;
+    Ok((m, ver))
 }
 
-fn write_manifest(store: &dyn Store, keys: &Option<crypto::Keys>, m: &Manifest) -> Result<(), String> {
+fn write_manifest_if(store: &dyn Store, keys: &Option<crypto::Keys>, m: &Manifest, expected: &Version) -> Result<bool, String> {
     let json = serde_json::to_vec(m).unwrap_or_default();
     let body = match keys {
         Some(k) => crypto::seal(k, &json),
         None => json,
     };
-    store.put(manifest_key(keys), &body)
+    store.put_if(manifest_key(keys), &body, expected)
 }
 
 /// Checks the settings against the store, as "Test connection" does.
@@ -324,7 +333,7 @@ pub fn test(r: &Remote, local_notes: usize, synced_before: bool) -> Result<Strin
     })
 }
 
-fn base_path(r: &Remote, root: &Path) -> Option<PathBuf> {
+pub(crate) fn base_path(r: &Remote, root: &Path) -> Option<PathBuf> {
     crate::store::dirs().map(|d| d.config().join("sync").join(format!("{}.json", r.id(root))))
 }
 
@@ -372,9 +381,10 @@ pub fn conflict_path(p: &str, device: &str, taken: &BTreeSet<String>) -> String 
     let file = p.rsplit('/').next().unwrap_or(p);
     let (stem, ext) = file.rsplit_once('.').unwrap_or((file, "md"));
     let dev = md::clean_name(device);
+    let lower: BTreeSet<String> = taken.iter().map(|t| t.to_lowercase()).collect();
     let mut c = md::join(dir, &format!("{stem} (conflict {dev}).{ext}"));
     let mut n = 2;
-    while taken.contains(&c) {
+    while taken.contains(&c) || lower.contains(&c.to_lowercase()) {
         c = md::join(dir, &format!("{stem} (conflict {dev} {n}).{ext}"));
         n += 1;
     }
@@ -438,7 +448,10 @@ fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> Result<R, String> +
 
 enum Change {
     Set(String, Entry),
-    Remove(String),
+    /// `(path, expected_remote_hash, object_key)`: only removes the entry and deletes its remote
+    /// object if the remote manifest still holds `expected_remote_hash`, so a concurrent edit on
+    /// another device is never deleted.
+    Remove(String, String, String),
     AddFolder(String),
     RemoveFolder(String),
     AddPin(String),
@@ -479,9 +492,21 @@ fn run_with(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &Optio
 }
 
 fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &Option<PathBuf>, pins: &BTreeSet<String>) -> Result<Outcome, String> {
+    run_with_opts(store, r, root, device, bp, pins, cfg!(any(target_os = "macos", target_os = "windows")))
+}
+
+fn run_with_opts(
+    store: &dyn Store,
+    r: &Remote,
+    root: &Path,
+    device: &str,
+    bp: &Option<PathBuf>,
+    pins: &BTreeSet<String>,
+    case_insensitive: bool,
+) -> Result<Outcome, String> {
     let mut store = Boxed(store);
     let keys = open_format(store.as_mut(), r, true)?;
-    let manifest = read_manifest(store.as_mut(), &keys)?;
+    let (manifest, manifest_ver) = read_manifest_versioned(store.as_mut(), &keys)?;
     let loaded = crate::vault::load(root).map_err(|e| format!("Could not read the folder: {e}"))?;
     let local_dirs = loaded.folders.into_iter().collect::<BTreeSet<String>>();
     let bp = bp.clone();
@@ -510,7 +535,7 @@ fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &
         stamps.insert(rel.clone(), (size, t, h.clone()));
         local.insert(rel, (Local::Image(path), h));
     }
-    let mut out = Outcome { place: store.place(), root: root.to_path_buf(), ..Default::default() };
+    let mut out = Outcome { place: store.place(), root: root.to_path_buf(), remote_id: r.id(root), ..Default::default() };
     let mut new_base = BTreeMap::new();
     let mut changes = Vec::new();
     let now = sign::now_secs() * 1000;
@@ -526,6 +551,10 @@ fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &
         /// Both sides changed: the remote version comes down under a new name, and goes up
         /// under it too, while this device's version goes up at the path.
         Both(&'a str, &'a Entry, String),
+        /// On a case-insensitive filesystem, a new remote file differs only in letter case from
+        /// another file being kept here: save it under a conflict name and remove the colliding
+        /// remote path so both versions survive on every device.
+        CaseConflict(&'a str, &'a Entry, String),
         DeleteRemote(&'a str, &'a Entry),
     }
     let mut steps = Vec::new();
@@ -562,10 +591,31 @@ fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &
             }
         }
     }
+    if case_insensitive {
+        let mut lower_taken: BTreeMap<String, String> = BTreeMap::new();
+        for p in local.keys() {
+            if !out.removes.iter().chain(&out.image_removes).any(|(r, _)| r == p) {
+                lower_taken.insert(p.to_lowercase(), p.clone());
+            }
+        }
+        for st in &mut steps {
+            if let Step::Down(p, e, None) = *st {
+                let low = p.to_lowercase();
+                if lower_taken.get(&low).is_some_and(|existing| existing != p) {
+                    let c = conflict_path(p, &e.device, &taken);
+                    taken.insert(c.clone());
+                    lower_taken.insert(c.to_lowercase(), c.clone());
+                    *st = Step::CaseConflict(p, e, c);
+                } else {
+                    lower_taken.insert(low, p.to_string());
+                }
+            }
+        }
+    }
 
     // 2. Downloads, 8 at a time.
     let wanted: Vec<&Entry> = steps.iter().filter_map(|s| match s {
-        Step::Down(_, e, _) | Step::Both(_, e, _) => Some(*e),
+        Step::Down(_, e, _) | Step::Both(_, e, _) | Step::CaseConflict(_, e, _) => Some(*e),
         _ => None,
     }).collect();
     let store_ref: &dyn Store = store.as_ref();
@@ -587,6 +637,13 @@ fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &
             out.pulls.push(Pull { path: p, text, seen, device });
         }
     };
+    let normalize = |p: &str, data: &[u8]| -> Vec<u8> {
+        if md::is_image(p) {
+            data.to_vec()
+        } else {
+            String::from_utf8_lossy(data).replace("\r\n", "\n").into_bytes()
+        }
+    };
     // 3. Lay out the uploads and the outcome.
     let mut ups: Vec<(String, Vec<u8>)> = Vec::new();
     let mut gone: Vec<(&str, &Entry)> = Vec::new();
@@ -599,25 +656,40 @@ fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &
                     // never changes, so another device can upload a newer version between this
                     // sync's manifest read and its download. With the manifest's hash, the next
                     // sync takes the newer text on disk for a change here and keeps both.
-                    let h = if md::is_image(p) { hash(&data) } else { hash(String::from_utf8_lossy(&data).replace("\r\n", "\n").as_bytes()) };
+                    let h = hash(&normalize(p, &data));
                     new_base.insert(p.to_string(), h);
                     give(&mut out, p.to_string(), data, seen, e.device.clone());
+                } else if let Some(old_b) = base.get(p) {
+                    // Another device deleted the object between our manifest read and GET: keep
+                    // the old base hash so the next sync deletes locally instead of resurrecting.
+                    new_base.insert(p.to_string(), old_b.clone());
                 }
             }
             Step::Both(p, e, c) => {
                 if let Some(data) = got.remove(&e.object) {
+                    let norm = normalize(p, &data);
                     out.conflicts.push(c.clone());
                     // The copy goes up at once, so every device sees the conflict.
-                    ups.push((c.clone(), data.clone()));
+                    ups.push((c.clone(), norm));
                     give(&mut out, c, data, None, e.device.clone());
                 }
                 ups.push((p.to_string(), body(&local[p].0)?.into_owned()));
+            }
+            Step::CaseConflict(p, e, c) => {
+                if let Some(data) = got.remove(&e.object) {
+                    let norm = normalize(p, &data);
+                    out.conflicts.push(c.clone());
+                    ups.push((c.clone(), norm));
+                    give(&mut out, c, data, None, e.device.clone());
+                    gone.push((p, e));
+                }
             }
             Step::DeleteRemote(p, e) => gone.push((p, e)),
         }
     }
 
-    // 4. Uploads and deletes, 8 at a time.
+    // 4. Uploads, 8 at a time. Remote object deletes wait until after the manifest commit, so a
+    //    concurrent edit on another device is never deleted out from under it.
     let sent = parallel(&ups, |(p, data)| -> Result<Entry, String> {
         let object = match &keys {
             Some(k) => crypto::object_name(k, p),
@@ -639,10 +711,8 @@ fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &
         changes.push(Change::Set(p.clone(), e));
         out.uploaded += 1;
     }
-    parallel(&gone, |(_, e)| store_ref.delete(&e.object))?;
-    for (p, _) in &gone {
-        changes.push(Change::Remove(p.to_string()));
-        out.deleted_remote += 1;
+    for (p, e) in &gone {
+        changes.push(Change::Remove((*p).to_string(), e.hash.clone(), e.object.clone()));
     }
 
     // Folders, after the notes: a folder stays while a note is left in it.
@@ -694,36 +764,67 @@ fn run_with_pins(store: &dyn Store, r: &Remote, root: &Path, device: &str, bp: &
         changes.extend(there.difference(&new_pins).map(|p| Change::RemovePin(p.clone())));
     }
 
+    // 5. Commit the manifest using conditional PUT (If-Match / If-None-Match). On a version
+    //    mismatch (412/409), re-read the manifest so another device's entries are preserved and
+    //    any delete whose target was updated concurrently is skipped.
+    let mut to_delete: Vec<String> = Vec::new();
     if !changes.is_empty() {
-        // Read the manifest again just before writing, so a device that synced meanwhile keeps
-        // its entries, then lay this sync's changes over it.
-        let mut fresh = read_manifest(store.as_mut(), &keys)?;
-        fresh.version = 1;
-        for c in changes {
-            match c {
-                Change::Set(p, e) => {
-                    fresh.files.insert(p, e);
-                }
-                Change::Remove(p) => {
-                    fresh.files.remove(&p);
-                }
-                Change::AddFolder(f) => {
-                    fresh.folders.insert(f);
-                }
-                Change::RemoveFolder(f) => {
-                    fresh.folders.remove(&f);
-                }
-                Change::AddPin(p) => {
-                    fresh.pins.get_or_insert_with(BTreeSet::new).insert(p);
-                }
-                Change::RemovePin(p) => {
-                    if let Some(s) = &mut fresh.pins {
-                        s.remove(&p);
+        let mut cur = manifest;
+        let mut cur_ver = manifest_ver;
+        let mut committed = false;
+        for attempt in 0..6 {
+            if attempt > 0 || matches!(cur_ver, Version::Unknown) {
+                let (m, v) = read_manifest_versioned(store.as_mut(), &keys)?;
+                cur = m;
+                cur_ver = v;
+            }
+            let mut next = cur.clone();
+            next.version = 1;
+            let mut iter_deletes = Vec::new();
+            for c in &changes {
+                match c {
+                    Change::Set(p, e) => {
+                        next.files.insert(p.clone(), e.clone());
+                    }
+                    Change::Remove(p, expected_hash, object) => {
+                        if next.files.get(p).is_some_and(|cur_e| cur_e.hash == *expected_hash) {
+                            next.files.remove(p);
+                            iter_deletes.push(object.clone());
+                        }
+                    }
+                    Change::AddFolder(f) => {
+                        next.folders.insert(f.clone());
+                    }
+                    Change::RemoveFolder(f) => {
+                        let pre = format!("{f}/");
+                        if !next.files.keys().any(|p| p.starts_with(&pre)) {
+                            next.folders.remove(f);
+                        }
+                    }
+                    Change::AddPin(p) => {
+                        next.pins.get_or_insert_with(BTreeSet::new).insert(p.clone());
+                    }
+                    Change::RemovePin(p) => {
+                        if let Some(s) = &mut next.pins {
+                            s.remove(p);
+                        }
                     }
                 }
             }
+            if write_manifest_if(store.as_mut(), &keys, &next, &cur_ver)? {
+                to_delete = iter_deletes;
+                committed = true;
+                break;
+            }
         }
-        write_manifest(store.as_mut(), &keys, &fresh)?;
+        if !committed {
+            return Err("Another device kept updating the remote notes. Typo tries again on the next sync.".into());
+        }
+    }
+    if !to_delete.is_empty() {
+        let del_ref = store.as_ref();
+        parallel(&to_delete, |obj| del_ref.delete(obj))?;
+        out.deleted_remote = to_delete.len();
     }
     stamps.retain(|p, _| new_base.contains_key(p));
     out.pins = Some(new_pins.clone());
