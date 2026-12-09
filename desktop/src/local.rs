@@ -347,9 +347,10 @@ impl App {
             return false;
         }
         self.local.last_check = t;
+        let done = self.writer.completed();
         let mut updates = Vec::new();
         for (k, doc) in &self.local.files {
-            if self.dirty.contains(k) {
+            if self.dirty.contains(k) || self.write_seq.get(k).is_some_and(|&w| w > done) {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(&doc.path) else { continue };
@@ -624,6 +625,40 @@ mod tests {
         });
         frames(&mut rt);
         assert!(rt.presented("panes").is_some(), "split pane renders with local file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_file_skips_reload_while_write_in_flight() {
+        let _env = crate::scroll_tests::ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut rt, dir) = setup("in-flight");
+        let f = dir.join("draft.txt");
+        std::fs::write(&f, "v0").unwrap();
+        let fk = key(&f.canonicalize().unwrap());
+
+        rt.update({
+            let f = f.clone();
+            move |s, tx| s.open_local_file(f, tx)
+        });
+        // Disk holds a previous save ("hello") whose stamp differs from doc.stamp ("v0"),
+        // while a newer write ("hello wor") has been enqueued and cleared from `dirty`
+        // but has not yet completed on the writer thread.
+        std::fs::write(&f, "hello").unwrap();
+        rt.update({
+            let fk = fk.clone();
+            move |s, _| {
+                s.set_text(&fk, "hello wor".into());
+                s.dirty.remove(&fk);
+                let pending = s.writer.completed() + 1;
+                s.record_write(&fk, pending);
+                assert!(!s.poll_local_files(10.0), "must not reload stale disk text while write is in flight");
+                assert_eq!(s.note_text(&fk), "hello wor");
+                // Once the write has completed, a real external change reloads normally.
+                s.record_write(&fk, s.writer.completed());
+                assert!(s.poll_local_files(12.0));
+                assert_eq!(s.note_text(&fk), "hello");
+            }
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

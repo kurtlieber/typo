@@ -114,6 +114,9 @@ pub struct App {
     pub update: crate::update::UpdateState,
     pub writer: Writer,
     pub(crate) dirty: BTreeSet<String>,
+    /// Sequence number of the latest disk write enqueued for each note or local file key.
+    /// Watcher scans that began before this write finished on disk are ignored.
+    pub(crate) write_seq: HashMap<String, u64>,
     save_at: Option<f64>,
     state_at: Option<f64>,
     /// The app clock in seconds, from `poll` (virtual in headless runs).
@@ -261,6 +264,7 @@ impl App {
             update: Default::default(),
             writer,
             dirty: BTreeSet::new(),
+            write_seq: HashMap::new(),
             save_at: None,
             state_at: None,
             now: std::cell::Cell::new(0.0),
@@ -490,6 +494,9 @@ impl App {
         }
         let now = Instant::now();
         let mut changed = self.poll_windows();
+        // Drain watcher events before flushing dirty notes so a stale scan cannot land right
+        // after `dirty` is cleared.
+        changed |= self.apply_outside_changes();
         if self.save_at.is_some_and(|due| t >= due) {
             self.flush_notes();
         } else if let Some(due) = self.save_at {
@@ -507,7 +514,6 @@ impl App {
         }
         changed |= self.sync_mcp_http();
         changed |= self.check_link_click(tx);
-        changed |= self.apply_outside_changes();
         changed |= self.poll_local_files(t);
         changed |= self.poll_sync(t, tx);
         changed |= self.poll_update(t, tx);
@@ -537,11 +543,16 @@ impl App {
     }
 
     fn watch_vault(&mut self) {
-        self.watcher = self.vault.as_ref().map(|v| crate::watch::start(v.path.clone(), self.waker.clone()));
+        let (next, done) = self.writer.seqs();
+        self.watcher = self.vault.as_ref().map(|v| crate::watch::start(v.path.clone(), next, done, self.waker.clone()));
     }
 
-    /// Takes changes other apps made to the folder. A note with edits not yet saved keeps
-    /// the edits; they overwrite the outside change when they save.
+    pub(crate) fn record_write(&mut self, key: impl Into<String>, seq: u64) {
+        self.write_seq.insert(key.into(), seq);
+    }
+
+    /// Takes changes other apps made to the folder. A note with edits not yet saved, or with a
+    /// write queued after the watcher scan began, keeps its text.
     fn apply_outside_changes(&mut self) -> bool {
         let Some(w) = &self.watcher else { return false };
         let c = match w.inbox.lock() {
@@ -552,8 +563,8 @@ impl App {
             return false;
         }
         let mut any = false;
-        for (rel, text) in c.changed {
-            if self.dirty.contains(&rel) || self.files().get(&rel) == Some(&text) {
+        for (rel, text, seen) in c.changed {
+            if self.dirty.contains(&rel) || self.write_seq.get(&rel).is_some_and(|&w| w > seen) || self.files().get(&rel) == Some(&text) {
                 continue;
             }
             if self.unlocked.contains_key(&rel) {
@@ -575,8 +586,8 @@ impl App {
             }
             any = true;
         }
-        for rel in c.removed {
-            if self.dirty.contains(&rel) {
+        for (rel, seen) in c.removed {
+            if self.dirty.contains(&rel) || self.write_seq.get(&rel).is_some_and(|&w| w > seen) {
                 continue;
             }
             if let Some(v) = &mut self.vault {
@@ -679,12 +690,14 @@ impl App {
         for key in std::mem::take(&mut self.dirty) {
             if crate::local::is_local(&key) {
                 if let Some(doc) = self.local.files.get(&key) {
-                    self.writer.send(Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                    let seq = self.writer.send(Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                    self.record_write(key, seq);
                 }
             } else if let Some(v) = &self.vault
                 && let Some(text) = v.files.get(&key)
             {
-                self.writer.send(Op::Write { root: v.path.clone(), rel: key, text: text.clone() });
+                let seq = self.writer.send(Op::Write { root: v.path.clone(), rel: key.clone(), text: text.clone() });
+                self.record_write(key, seq);
                 wrote_vault = true;
             }
         }
@@ -812,6 +825,7 @@ impl App {
         self.vault = Some(v);
         self.local.files.clear();
         self.edits.clear();
+        self.write_seq.clear();
         self.rebuild_names();
         if self.waker.is_some() {
             self.watch_vault();
@@ -1056,10 +1070,12 @@ impl App {
             if self.dirty.remove(p)
                 && let Some(doc) = self.local.files.get(p)
             {
-                self.writer.send(Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                let seq = self.writer.send(Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                self.record_write(p, seq);
             }
             if !self.note_windows.iter().any(|w| w.path == p) {
                 self.local.files.remove(p);
+                self.write_seq.remove(p);
             }
         }
         if self.active.as_deref() == Some(p) {
@@ -1110,7 +1126,8 @@ impl App {
         v.files.remove(&p);
         let root = v.path.clone();
         self.dirty.remove(&p);
-        self.writer.send(Op::Delete { root, rel: p.clone() });
+        let seq = self.writer.send(Op::Delete { root, rel: p.clone() });
+        self.record_write(&p, seq);
         self.recent.retain(|x| x != &p);
         self.pinned.retain(|x| x != &p);
         self.close_tab(&p);
@@ -1217,7 +1234,9 @@ impl App {
             }
         }
         // The rename goes to disk first, then any rewritten notes, the renamed one included.
-        self.writer.send(Op::Rename { root, from: old.clone(), to: np.clone() });
+        let seq = self.writer.send(Op::Rename { root, from: old.clone(), to: np.clone() });
+        self.record_write(&old, seq);
+        self.record_write(&np, seq);
         if let Some(u) = self.unlocked.remove(&old) {
             self.unlocked.insert(np.clone(), u);
         }
@@ -1414,4 +1433,88 @@ fn long_date(year: i32, month: u32, day: u32) -> String {
     let y = if month < 3 { year - 1 } else { year };
     let w = (y + y / 4 - y / 100 + y / 400 + T[(month as usize + 11) % 12] + day as i32).rem_euclid(7);
     format!("{} {} {}", DAYS[w as usize], day, MONTHS[(month as usize + 11) % 12])
+}
+
+#[cfg(test)]
+mod watcher_race_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stale_watcher_scan_does_not_overwrite_recent_edit() {
+        let dir = std::env::temp_dir().join(format!("typo-watch-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Note.md"), "v0").unwrap();
+
+        let writer = Writer::start(None);
+        let mut app = App::blank(Persist::default(), writer);
+        app.load_vault(&dir).unwrap();
+        app.watcher = Some(crate::watch::Watcher::dummy());
+        app.tabs = vec!["Note.md".into()];
+        app.active = Some("Note.md".into());
+        app.ensure_edit();
+
+        // First auto-save lands on disk ("hello").
+        app.now.set(0.0);
+        app.set_text("Note.md", "hello".into());
+        app.flush_notes();
+        app.writer.wait(Duration::from_secs(5));
+        let seq_after_v1 = app.writer.completed();
+
+        // User keeps typing ("hello wor"): dirty, save due at t = 1.0.
+        app.now.set(0.5);
+        app.set_text("Note.md", "hello wor".into());
+        assert!(app.dirty.contains("Note.md"));
+
+        // 1. Same-frame race: watcher delivers the earlier save ("hello") right as the
+        //    next auto-save triggers in poll().
+        {
+            let w = app.watcher.as_ref().unwrap();
+            w.inbox.lock().unwrap().changed.push(("Note.md".into(), "hello".into(), seq_after_v1));
+        }
+        let mut rt = rune::Runtime::new(
+            App::blank(Persist::default(), Writer::start(None)),
+            crate::ui::view,
+            (800.0, 600.0),
+            rune::Env { system_dark: false, scale: 1.0 },
+        );
+        rt.update(|_, tx| {
+            app.poll(1.0, tx);
+        });
+        assert!(!app.dirty.contains("Note.md"), "auto-save should have flushed");
+        assert_eq!(app.files().get("Note.md").map(String::as_str), Some("hello wor"));
+        assert_eq!(app.edits.get("Note.md").map(|e| e.text.as_str()), Some("hello wor"));
+
+        // 2. Cross-thread race: after dirty was cleared by flush_notes(), a scan that began at
+        //    seq_after_v1 delivers the older text ("hello") on the next poll.
+        {
+            let w = app.watcher.as_ref().unwrap();
+            w.inbox.lock().unwrap().changed.push(("Note.md".into(), "hello".into(), seq_after_v1));
+        }
+        assert!(!app.apply_outside_changes());
+        assert_eq!(app.files().get("Note.md").map(String::as_str), Some("hello wor"));
+        assert_eq!(app.edits.get("Note.md").map(|e| e.text.as_str()), Some("hello wor"));
+
+        // 3. Stale removal from an earlier scan must not delete a note with a newer write.
+        {
+            let w = app.watcher.as_ref().unwrap();
+            w.inbox.lock().unwrap().removed.push(("Note.md".into(), seq_after_v1));
+        }
+        assert!(!app.apply_outside_changes());
+        assert_eq!(app.files().get("Note.md").map(String::as_str), Some("hello wor"));
+
+        // 4. Genuine external edit observed after the latest write finished is still applied.
+        app.writer.wait(Duration::from_secs(5));
+        let seq_after_v2 = app.writer.completed();
+        {
+            let w = app.watcher.as_ref().unwrap();
+            w.inbox.lock().unwrap().changed.push(("Note.md".into(), "edited elsewhere".into(), seq_after_v2));
+        }
+        assert!(app.apply_outside_changes());
+        assert_eq!(app.files().get("Note.md").map(String::as_str), Some("edited elsewhere"));
+        assert_eq!(app.edits.get("Note.md").map(|e| e.text.as_str()), Some("edited elsewhere"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

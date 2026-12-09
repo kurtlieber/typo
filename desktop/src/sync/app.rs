@@ -152,10 +152,16 @@ impl App {
 
     /// Writes unsaved notes without asking for another sync.
     fn flush_notes_quiet(&mut self) {
-        let Some(v) = &self.vault else { return };
+        let Some(root) = self.vault.as_ref().map(|v| v.path.clone()) else { return };
         for rel in std::mem::take(&mut self.dirty) {
-            if let Some(text) = v.files.get(&rel) {
-                self.writer.send(Op::Write { root: v.path.clone(), rel, text: text.clone() });
+            if crate::local::is_local(&rel) {
+                if let Some(doc) = self.local.files.get(&rel) {
+                    let seq = self.writer.send(Op::WriteAbs { path: doc.path.clone(), text: doc.disk_text() });
+                    self.record_write(rel, seq);
+                }
+            } else if let Some(text) = self.vault.as_ref().and_then(|v| v.files.get(&rel)).cloned() {
+                let seq = self.writer.send(Op::Write { root: root.clone(), rel: rel.clone(), text });
+                self.record_write(rel, seq);
             }
         }
     }
@@ -272,7 +278,8 @@ impl App {
                 pl.path
             };
             let text = pl.text;
-            self.writer.send(Op::Write { root: root.clone(), rel: path.clone(), text: text.clone() });
+            let seq = self.writer.send(Op::Write { root: root.clone(), rel: path.clone(), text: text.clone() });
+            self.record_write(&path, seq);
             // An unlocked note opens the new sealed text with its key, or locks again.
             if self.unlocked.contains_key(&path) {
                 self.outside_locked_text(&path, text);
@@ -308,7 +315,8 @@ impl App {
             if let Some(v) = &mut self.vault {
                 v.files.remove(&p);
             }
-            self.writer.send(Op::Delete { root: root.clone(), rel: p.clone() });
+            let seq = self.writer.send(Op::Delete { root: root.clone(), rel: p.clone() });
+            self.record_write(&p, seq);
             if self.tabs.contains(&p) {
                 self.close_tab(&p);
             }

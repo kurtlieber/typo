@@ -3,21 +3,29 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 /// What changed on disk since the last look: new or changed notes with their text, and
-/// removed notes.
+/// removed notes. Each entry carries the writer's completed sequence from before the scan began,
+/// so the app can ignore scans that started before its own latest write reached disk.
 #[derive(Default, Debug)]
 pub struct Changes {
-    pub changed: Vec<(String, String)>,
-    pub removed: Vec<String>,
+    pub changed: Vec<(String, String, u64)>,
+    pub removed: Vec<(String, u64)>,
 }
 
 pub struct Watcher {
     pub inbox: Arc<Mutex<Changes>>,
     stop: Arc<AtomicBool>,
+}
+
+impl Watcher {
+    #[cfg(test)]
+    pub(crate) fn dummy() -> Watcher {
+        Watcher { inbox: Arc::default(), stop: Arc::new(AtomicBool::new(true)) }
+    }
 }
 
 impl Drop for Watcher {
@@ -51,7 +59,7 @@ fn snapshot(root: &PathBuf) -> BTreeMap<String, (SystemTime, u64)> {
     out
 }
 
-pub fn start(root: PathBuf, waker: Option<rune::Waker>) -> Watcher {
+pub fn start(root: PathBuf, next_seq: Arc<AtomicU64>, done_seq: Arc<AtomicU64>, waker: Option<rune::Waker>) -> Watcher {
     let inbox: Arc<Mutex<Changes>> = Arc::default();
     let stop = Arc::new(AtomicBool::new(false));
     let (inbox2, stop2) = (inbox.clone(), stop.clone());
@@ -62,6 +70,12 @@ pub fn start(root: PathBuf, waker: Option<rune::Waker>) -> Watcher {
             if stop2.load(Ordering::SeqCst) {
                 break;
             }
+            let seen = done_seq.load(Ordering::Acquire);
+            if seen != next_seq.load(Ordering::Acquire) {
+                // A write from Typo is in flight: wait for the next tick so `last` does not
+                // advance past an external edit that lands alongside it.
+                continue;
+            }
             let now = snapshot(&root);
             if now == last {
                 continue;
@@ -70,12 +84,14 @@ pub fn start(root: PathBuf, waker: Option<rune::Waker>) -> Watcher {
             for (rel, meta) in &now {
                 if last.get(rel) != Some(meta) {
                     if let Ok(t) = std::fs::read_to_string(root.join(rel)) {
-                        c.changed.push((rel.clone(), t.replace("\r\n", "\n")));
+                        c.changed.push((rel.clone(), t.replace("\r\n", "\n"), seen));
                     }
                 }
             }
-            c.removed = last.keys().filter(|k| !now.contains_key(*k)).cloned().collect();
-            last = now;
+            c.removed = last.keys().filter(|k| !now.contains_key(*k)).map(|k| (k.clone(), seen)).collect();
+            if seen == next_seq.load(Ordering::Acquire) {
+                last = now;
+            }
             if c.changed.is_empty() && c.removed.is_empty() {
                 continue;
             }
@@ -119,6 +135,9 @@ pub fn watch_theme(waker: rune::Waker) -> Arc<AtomicBool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+
     #[test]
     fn reports_outside_edits_and_removals() {
         let dir = std::env::temp_dir().join(format!("typo-watch-{}", std::process::id()));
@@ -126,14 +145,16 @@ mod tests {
         std::fs::create_dir_all(dir.join("Sub")).unwrap();
         std::fs::write(dir.join("A.md"), "one").unwrap();
         std::fs::write(dir.join("Sub/B.md"), "two").unwrap();
-        let w = super::start(dir.clone(), None);
+        let next = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicU64::new(0));
+        let w = super::start(dir.clone(), next, done, None);
         std::thread::sleep(std::time::Duration::from_millis(300));
         std::fs::write(dir.join("A.md"), "one, edited elsewhere").unwrap();
         std::fs::remove_file(dir.join("Sub/B.md")).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2200));
         let c = std::mem::take(&mut *w.inbox.lock().unwrap());
-        assert_eq!(c.changed, vec![("A.md".to_string(), "one, edited elsewhere".to_string())]);
-        assert_eq!(c.removed, vec!["Sub/B.md".to_string()]);
+        assert_eq!(c.changed, vec![("A.md".to_string(), "one, edited elsewhere".to_string(), 0)]);
+        assert_eq!(c.removed, vec![("Sub/B.md".to_string(), 0)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

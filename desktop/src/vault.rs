@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -112,29 +113,35 @@ pub enum Op {
 /// Disk work runs on this thread in the order it was sent. Errors land in `errors`.
 #[derive(Clone)]
 pub struct Writer {
-    tx: Sender<Op>,
+    tx: Sender<(u64, Op)>,
+    next_seq: Arc<AtomicU64>,
+    done_seq: Arc<AtomicU64>,
     pub errors: Arc<Mutex<Vec<String>>>,
     /// How many operations failed since the start. It only goes up.
-    pub failed: Arc<std::sync::atomic::AtomicUsize>,
+    pub failed: Arc<AtomicUsize>,
 }
 
 impl Writer {
     pub fn start(waker: Option<rune::Waker>) -> Writer {
-        let (tx, rx) = channel::<Op>();
+        let (tx, rx) = channel::<(u64, Op)>();
+        let next_seq = Arc::new(AtomicU64::new(0));
+        let done_seq = Arc::new(AtomicU64::new(0));
+        let done_seq2 = done_seq.clone();
         let errors: Arc<Mutex<Vec<String>>> = Arc::default();
         let errs = errors.clone();
-        let failed: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let failed: Arc<AtomicUsize> = Arc::default();
         let failed2 = failed.clone();
         std::thread::Builder::new()
             .name("typo-writer".into())
             .spawn(move || {
-                while let Ok(op) = rx.recv() {
+                while let Ok((seq, op)) = rx.recv() {
                     if let Op::Barrier(done) = &op {
+                        done_seq2.store(seq, Ordering::Release);
                         let _ = done.send(());
                         continue;
                     }
                     if let Op::SaveSyncBase { path, bytes, failures_before } = &op {
-                        let r = if failed2.load(std::sync::atomic::Ordering::SeqCst) > *failures_before {
+                        let r = if failed2.load(Ordering::SeqCst) > *failures_before {
                             std::fs::remove_file(path).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
                         } else {
                             write_atomic(path, bytes)
@@ -142,10 +149,11 @@ impl Writer {
                         if let Err(e) = r {
                             eprintln!("typo: could not save the sync record: {e}");
                         }
+                        done_seq2.store(seq, Ordering::Release);
                         continue;
                     }
                     if let Err(e) = apply(&op) {
-                        failed2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        failed2.fetch_add(1, Ordering::SeqCst);
                         let what = match &op {
                             Op::Write { rel, .. } | Op::WriteBytes { rel, .. } | Op::Delete { rel, .. } | Op::DeleteFolder { rel, .. } | Op::Mkdir { rel, .. } => rel.clone(),
                             Op::WriteAbs { path, .. } => crate::store::tilde(path),
@@ -160,14 +168,27 @@ impl Writer {
                             w();
                         }
                     }
+                    done_seq2.store(seq, Ordering::Release);
                 }
             })
             .ok();
-        Writer { tx, errors, failed }
+        Writer { tx, next_seq, done_seq, errors, failed }
     }
 
-    pub fn send(&self, op: Op) {
-        let _ = self.tx.send(op);
+    pub fn send(&self, op: Op) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.tx.send((seq, op));
+        seq
+    }
+
+    /// Monotonic counters of operations enqueued and finished on disk.
+    pub fn seqs(&self) -> (Arc<AtomicU64>, Arc<AtomicU64>) {
+        (self.next_seq.clone(), self.done_seq.clone())
+    }
+
+    /// Sequence number of the latest operation finished on disk.
+    pub fn completed(&self) -> u64 {
+        self.done_seq.load(Ordering::Acquire)
     }
 }
 
